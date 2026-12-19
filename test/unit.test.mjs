@@ -21,6 +21,7 @@ import {
   buildMcpToolResultContent,
   clampEffectiveContextWindow,
   classifyInBandAgyApiError,
+  cleanupDisposableAgySessionDb,
   computeHistoryPrefixDigest,
   computeToolsFingerprint,
   convertDshMessagesToAgySteps,
@@ -32,6 +33,7 @@ import {
   hydrateAgyConversationDb,
   isAmbientContextMessage,
   isInBandStreamInterruptedNotice,
+  isTransportRecycleError,
   planSessionSync,
   plannerPayloadHasToolCalls,
   reconcileFinalStepUsage,
@@ -2014,4 +2016,136 @@ test('Boundary 6: cli doctor enforces --timeout and safely ignores invalid --tim
   const okReport = JSON.parse(stdout);
   assert.equal(okReport.ok, true);
   assert.equal(okReport.rawModelCount, 4);
+});
+
+test('Fix 1 invariant: planSessionSync never uses warm-incremental for disconnected tool-call anchors', () => {
+  const tools = [{ name: 'bash', description: 'Run command', parameters: { type: 'object' } }];
+  const fp = computeToolsFingerprint(tools);
+  const u1 = { id: 'u-1', role: 'user', content: [{ type: 'text', text: 'Run long build' }], source: { kind: 'user' } };
+  const digest = computeHistoryPrefixDigest([u1], 1);
+  const aTool = {
+    id: 'a-1',
+    role: 'assistant',
+    content: [{ type: 'tool-call', id: 'tc-long', name: 'bash', arguments: '{"cmd":"build"}' }],
+    source: {
+      replayState: {
+        response: {
+          version: 1,
+          dshSessionId: 'dsh-tool-cont',
+          acpSessionId: 'acp-warm-tool-1',
+          rawModelId: 'gemini-4-carbon-medium',
+          syncedMessageCount: 2,
+          toolsFingerprint: fp,
+          historyPrefixDigest: digest,
+        },
+      },
+    },
+  };
+  const tr = { id: 'tr-1', role: 'tool', toolCallId: 'tc-long', content: [{ type: 'text', text: 'BUILD OK' }], source: { kind: 'tool' } };
+
+  // 1. Live pending MCP callback dropped (pendingToolCallIds empty) + only tool result in tail:
+  //    MUST rebuild trajectory (`cold-full-replay`, reason `disconnected-tool-turn`), NEVER `warm-incremental`!
+  const disconnected = planSessionSync({
+    messages: [u1, aTool, tr],
+    activeAcpSessionId: 'acp-warm-tool-1',
+    lastToolsFingerprint: fp,
+    currentToolsFingerprint: fp,
+    lastHistoryPrefixDigest: digest,
+    pendingToolCallIds: new Set(),
+    allowResumeFromReplay: true,
+    dshSessionId: 'dsh-tool-cont',
+  });
+  assert.equal(disconnected.kind, 'cold-full-replay');
+  assert.equal(disconnected.reason, 'disconnected-tool-turn');
+
+  // 2. If user interrupted the tool and typed a brand-new user turn, fall through to resume-incremental
+  //    (repairs SQLite tail in place and preserves KV cache!)
+  const u2 = { id: 'u-2', role: 'user', content: [{ type: 'text', text: 'Never mind, explain the error' }], source: { kind: 'user' } };
+  const interruptedThenNewUser = planSessionSync({
+    messages: [u1, aTool, tr, u2],
+    activeAcpSessionId: 'acp-warm-tool-1',
+    lastToolsFingerprint: fp,
+    currentToolsFingerprint: fp,
+    lastHistoryPrefixDigest: digest,
+    pendingToolCallIds: new Set(),
+    allowResumeFromReplay: true,
+    dshSessionId: 'dsh-tool-cont',
+  });
+  assert.equal(interruptedThenNewUser.kind, 'resume-incremental');
+  assert.equal(interruptedThenNewUser.resumeAcpSessionId, 'acp-warm-tool-1');
+  assert.equal(interruptedThenNewUser.anchorHadToolCalls, true);
+
+  // 3. Normal non-tool assistant anchor still stays warm-incremental (zero regression)
+  const aText = {
+    ...aTool,
+    content: [{ type: 'text', text: 'Done!' }],
+  };
+  const normalWarm = planSessionSync({
+    messages: [u1, aText, u2],
+    activeAcpSessionId: 'acp-warm-tool-1',
+    lastToolsFingerprint: fp,
+    currentToolsFingerprint: fp,
+    lastHistoryPrefixDigest: digest,
+    pendingToolCallIds: new Set(),
+    allowResumeFromReplay: true,
+    dshSessionId: 'dsh-tool-cont',
+  });
+  assert.equal(normalWarm.kind, 'warm-incremental');
+});
+
+test('Fix 2 invariant: isTransportRecycleError triggers only on auth/control-plane/process failures, never on 429/403/Abort', async () => {
+  const { HarnessError, INVALID_CREDENTIAL_CODE, QUOTA_EXCEEDED_CODE } = await import('@deepseek-ai/dsh-llm');
+
+  // Positive: should recycle
+  assert.equal(isTransportRecycleError(new HarnessError('expired', INVALID_CREDENTIAL_CODE)), true);
+  assert.equal(isTransportRecycleError(new Error("ACP RPC 'initialize' timed out after 60000ms")), true);
+  assert.equal(isTransportRecycleError(new Error("ACP RPC 'session/new' timed out after 60000ms")), true);
+  assert.equal(isTransportRecycleError(new Error("ACP RPC 'session/load' timed out after 60000ms")), true);
+  assert.equal(isTransportRecycleError(new Error('Antigravity CLI exited unexpectedly (code=1, signal=null)')), true);
+  assert.equal(isTransportRecycleError(new Error('dsh-agy-native: cannot write to closed worker')), true);
+
+  // Negative: must NEVER recycle (avoid restart storms or user-cancel thrashing)
+  assert.equal(isTransportRecycleError(new HarnessError('429 quota', QUOTA_EXCEEDED_CODE)), false);
+  assert.equal(isTransportRecycleError(new HarnessError('bad arg', 'INVALID_ARGS')), false);
+  assert.equal(isTransportRecycleError(new Error("ACP RPC 'session/prompt' timed out after 30000ms")), false);
+  const abortErr = new Error('User cancelled');
+  abortErr.name = 'AbortError';
+  assert.equal(isTransportRecycleError(abortErr), false);
+  const ac = new AbortController();
+  ac.abort(new Error('aborted'));
+  assert.equal(isTransportRecycleError(new HarnessError('expired', INVALID_CREDENTIAL_CODE), ac.signal), false);
+});
+
+test('Fix 3 invariant: cleanupDisposableAgySessionDb removes only validated session DB files and blocks traversal', async () => {
+  const tmpState = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-cleanup-unit-'));
+  const convDir = path.join(tmpState, 'conversations');
+  fs.mkdirSync(convDir, { recursive: true });
+  const env = { ...process.env, AGY_STATE_DIR: tmpState };
+
+  try {
+    const victim = path.join(convDir, 'disp-sess-1.db');
+    const keepMain = path.join(convDir, 'main-sess-1.db');
+    const keepSummaries = path.join(tmpState, 'conversation_summaries.db');
+    fs.writeFileSync(victim, 'db');
+    fs.writeFileSync(`${victim}-shm`, 'shm');
+    fs.writeFileSync(keepMain, 'keep');
+    fs.writeFileSync(keepSummaries, 'summaries');
+
+    // Path traversal / unsafe IDs must be rejected silently without touching anything
+    assert.equal((await cleanupDisposableAgySessionDb('../conversation_summaries', env)).removed, false);
+    assert.equal((await cleanupDisposableAgySessionDb('sub/dir', env)).removed, false);
+    assert.equal((await cleanupDisposableAgySessionDb('', env)).removed, false);
+    assert.equal(fs.existsSync(keepSummaries), true);
+
+    // Valid disposable session DB + sidecars removed cleanly; sibling DBs untouched
+    const res = await cleanupDisposableAgySessionDb('disp-sess-1', env);
+    assert.equal(res.removed, true);
+    assert.equal(res.error, undefined);
+    assert.equal(fs.existsSync(victim), false);
+    assert.equal(fs.existsSync(`${victim}-shm`), false);
+    assert.equal(fs.existsSync(keepMain), true);
+    assert.equal(fs.existsSync(keepSummaries), true);
+  } finally {
+    fs.rmSync(tmpState, { recursive: true, force: true });
+  }
 });

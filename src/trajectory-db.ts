@@ -125,6 +125,56 @@ export function resolveAgyConversationDbPath(
   return path.join(stateDir, 'conversations', `${sessionId}.db`);
 }
 
+const SAFE_SESSION_ID_RE = /^[A-Za-z0-9._-]+$/;
+
+/** Wait briefly for SQLite's `-wal` sidecar to disappear after a worker closes a session DB. */
+export async function waitForSqliteWalClear(dbPath: string, maxWaitMs = 800): Promise<void> {
+  const walPath = `${dbPath}-wal`;
+  const deadline = Date.now() + maxWaitMs;
+  while (fs.existsSync(walPath) && Date.now() < deadline) {
+    await new Promise<void>((r) => setTimeout(r, 25));
+  }
+}
+
+/**
+ * Best-effort cleanup of a provably dead, plugin-owned disposable SQLite trajectory DB
+ * (`<sessionId>.db` and its `-wal`/`-shm` sidecars) after `session/close`.
+ * Never touches `conversation_summaries.db`, active conversation DBs, or paths outside
+ * `<stateDir>/conversations`.
+ */
+export async function cleanupDisposableAgySessionDb(
+  sessionId: string | undefined,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<{ removed: boolean; error?: string }> {
+  if (!sessionId || !SAFE_SESSION_ID_RE.test(sessionId) || sessionId.includes('..')) {
+    return { removed: false };
+  }
+  const dbPath = resolveAgyConversationDbPath(sessionId, env);
+  const expectedDir = path.dirname(resolveAgyConversationDbPath('probe', env));
+  if (path.dirname(dbPath) !== expectedDir) {
+    return { removed: false };
+  }
+  if (!fs.existsSync(dbPath) && !fs.existsSync(`${dbPath}-wal`) && !fs.existsSync(`${dbPath}-shm`)) {
+    return { removed: false };
+  }
+  await waitForSqliteWalClear(dbPath, 1500);
+  let removed = false;
+  let lastError: string | undefined;
+  for (const suffix of ['', '-wal', '-shm']) {
+    const target = `${dbPath}${suffix}`;
+    try {
+      fs.unlinkSync(target);
+      if (suffix === '') removed = true;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code !== 'ENOENT') {
+        lastError = err instanceof Error ? err.message : String(err);
+      }
+    }
+  }
+  return lastError ? { removed, error: lastError } : { removed };
+}
+
 /**
  * Split a full DSH `RequestMessage[]` list into:
  * - `historyMessages`: messages up through the last completed `assistant` / `tool` message

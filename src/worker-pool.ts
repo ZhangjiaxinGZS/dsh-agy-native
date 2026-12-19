@@ -1,5 +1,10 @@
 import fs from 'node:fs';
-import { ToolCallId } from '@deepseek-ai/dsh-llm';
+import {
+  HarnessError,
+  INVALID_CREDENTIAL_CODE,
+  QUOTA_EXCEEDED_CODE,
+  ToolCallId,
+} from '@deepseek-ai/dsh-llm';
 import type {
   GenerateOptions,
   StreamChunk,
@@ -28,11 +33,13 @@ import {
   type ImageBytesLoader,
 } from './session-sync.js';
 import {
+  cleanupDisposableAgySessionDb,
   convertDshMessagesToAgySteps,
   hydrateAgyConversationDb,
   repairAgyConversationDbTail,
   resolveAgyConversationDbPath,
   splitMessagesForTrajectorySync,
+  waitForSqliteWalClear,
 } from './trajectory-db.js';
 import type {
   AcpPromptPart,
@@ -89,14 +96,6 @@ class AsyncEventQueue<T> {
     return new Promise<IteratorResult<T>>((resolve) => {
       this.#waiters.push(resolve);
     });
-  }
-}
-
-async function waitForSqliteWalClear(dbPath: string, maxWaitMs = 800): Promise<void> {
-  const walPath = `${dbPath}-wal`;
-  const deadline = Date.now() + maxWaitMs;
-  while (fs.existsSync(walPath) && Date.now() < deadline) {
-    await new Promise<void>((r) => setTimeout(r, 25));
   }
 }
 
@@ -482,22 +481,88 @@ export function reconcileFinalStepUsage(
   };
 }
 
-/** Owns one ACP transport, including its initialization and crash replacement. */
+const TRANSPORT_CONTROL_TIMEOUT_RE =
+  /ACP RPC '(?:initialize|session\/new|session\/load)' timed out/i;
+const TRANSPORT_DEAD_PROCESS_RE =
+  /Antigravity (?:CLI exited unexpectedly|stdin error)|dsh-agy-native: (?:worker is not running|cannot write to closed worker|worker client already closed)/i;
+
+/**
+ * Determine whether an error indicates a broken/unauthenticated/stale ACP transport that
+ * should be detached and replaced on the next turn (never triggers on user aborts, 429 quota,
+ * or 403 policy rejections).
+ */
+export function isTransportRecycleError(error: unknown, signal?: AbortSignal): boolean {
+  if (signal?.aborted) return false;
+  if (error instanceof HarnessError) {
+    if (error.code === INVALID_CREDENTIAL_CODE) return true;
+    if (error.code === QUOTA_EXCEEDED_CODE || error.code === 'INVALID_ARGS') return false;
+  }
+  if (error instanceof Error && error.name === 'AbortError') return false;
+  const message = error instanceof Error ? error.message : String(error ?? '');
+  if (!message) return false;
+  if (TRANSPORT_CONTROL_TIMEOUT_RE.test(message) || TRANSPORT_DEAD_PROCESS_RE.test(message)) {
+    return true;
+  }
+  return /\bUNAUTHENTICATED\b/i.test(message);
+}
+
+/** Owns one ACP transport, including initialization, crash replacement, and drain-safe recycling. */
 class SharedTransport {
   #client?: AcpWorkerClient;
   #opening?: Promise<AcpWorkerClient>;
+  readonly #activeLeases = new Map<AcpWorkerClient, number>();
+  readonly #tainted = new Set<AcpWorkerClient>();
   #closed = false;
 
   async get(cfg: ResolvedAgyAcpConfig): Promise<AcpWorkerClient> {
     if (this.#closed) throw new Error('ACP transport disposed');
     if (this.#opening) return this.#opening;
-    if (this.#client?.alive) return this.#client;
+    if (this.#client?.alive && !this.#tainted.has(this.#client)) return this.#client;
     this.#opening = this.#open(cfg).finally(() => { this.#opening = undefined; });
     return this.#opening;
   }
 
+  acquireLease(client: AcpWorkerClient): () => Promise<void> {
+    this.#activeLeases.set(client, (this.#activeLeases.get(client) ?? 0) + 1);
+    let released = false;
+    return async () => {
+      if (released) return;
+      released = true;
+      const next = (this.#activeLeases.get(client) ?? 1) - 1;
+      if (next > 0) {
+        this.#activeLeases.set(client, next);
+        return;
+      }
+      this.#activeLeases.delete(client);
+      if (this.#tainted.has(client) || this.#closed) {
+        this.#tainted.delete(client);
+        if (this.#client === client) this.#client = undefined;
+        await client.dispose().catch(() => {});
+      }
+    };
+  }
+
+  /** Detach an unhealthy client so new turns spawn fresh while active sibling turns drain safely. */
+  async taintAndDetach(client: AcpWorkerClient | undefined): Promise<boolean> {
+    if (!client) return false;
+    const wasCurrent = this.#client === client;
+    if (wasCurrent) {
+      this.#client = undefined;
+    }
+    this.#tainted.add(client);
+    if ((this.#activeLeases.get(client) ?? 0) === 0) {
+      this.#tainted.delete(client);
+      await client.dispose().catch(() => {});
+    }
+    return wasCurrent || !client.alive;
+  }
+
   async #open(cfg: ResolvedAgyAcpConfig): Promise<AcpWorkerClient> {
-    await this.#client?.dispose();
+    const prev = this.#client;
+    if (prev && !this.#tainted.has(prev) && (this.#activeLeases.get(prev) ?? 0) === 0) {
+      this.#client = undefined;
+      await prev.dispose().catch(() => {});
+    }
     const agyPath = resolveAgyBinary(cfg.agyPath);
     const client = new AcpWorkerClient({
       agyPath,
@@ -510,7 +575,8 @@ class SharedTransport {
       await client.start();
       return client;
     } catch (error) {
-      await client.dispose();
+      if (this.#client === client) this.#client = undefined;
+      await client.dispose().catch(() => {});
       throw error;
     }
   }
@@ -518,7 +584,14 @@ class SharedTransport {
   async dispose(): Promise<void> {
     this.#closed = true;
     await this.#opening?.catch(() => {});
-    await this.#client?.dispose();
+    const toDispose = new Set<AcpWorkerClient>();
+    if (this.#client) toDispose.add(this.#client);
+    for (const c of this.#tainted) toDispose.add(c);
+    for (const c of this.#activeLeases.keys()) toDispose.add(c);
+    this.#client = undefined;
+    this.#tainted.clear();
+    this.#activeLeases.clear();
+    await Promise.allSettled([...toDispose].map((c) => c.dispose()));
   }
 }
 
@@ -536,15 +609,18 @@ export class SessionRuntime {
 
   readonly #transport: SharedTransport;
   readonly #ownsTransport: boolean;
+  readonly #disposableSlot: boolean;
   readonly #onIdle?: () => void;
   #client?: AcpWorkerClient;
   #endpoint?: McpSessionEndpoint;
   #activeAcpSessionId?: string;
+  #ownedDisposableSessionId?: string;
   #activeRawModelId?: string;
   #lastToolsFingerprint?: string;
   #lastHistoryPrefixDigest?: string;
   #cachedPromptBaseline = 0;
   #inFlightPrompt?: Promise<AcpPromptResponse>;
+  #inFlightPromptLease?: () => Promise<void>;
   #inFlightTurnUsage?: InFlightTurnUsageState;
 
   #busy = false;
@@ -555,6 +631,7 @@ export class SessionRuntime {
   constructor(opts: {
     id: string;
     transport?: SharedTransport;
+    disposable?: boolean;
     onIdle?: () => void;
     getConfig: () => ResolvedAgyAcpConfig;
     mcpBridge: LoopbackMcpBridge;
@@ -565,12 +642,27 @@ export class SessionRuntime {
     this.id = opts.id;
     this.#transport = opts.transport ?? new SharedTransport();
     this.#ownsTransport = !opts.transport;
+    this.#disposableSlot = Boolean(opts.disposable);
     this.#onIdle = opts.onIdle;
     this.#getConfig = opts.getConfig;
     this.#mcpBridge = opts.mcpBridge;
     this.#catalog = opts.catalog;
     this.#loadImage = opts.loadImage;
     this.#logger = opts.logger;
+  }
+
+  async #cleanupDisposableDb(sessionId: string | undefined, reason: string): Promise<void> {
+    if (!sessionId) return;
+    const res = await cleanupDisposableAgySessionDb(sessionId);
+    if (res.error) {
+      this.#logger?.warn?.(
+        '[%s] disposable_db_cleanup_failed: sid=%s reason=%s error=%s',
+        this.id,
+        sessionId,
+        reason,
+        res.error,
+      );
+    }
   }
 
   #invalidateAcpSession(sessionId: string | undefined, reason: string): void {
@@ -618,10 +710,25 @@ export class SessionRuntime {
   async probeCatalog(): Promise<AcpAgentCapabilitiesSummary> {
     const cfg = this.#getConfig();
     const client = await this.#ensureClient(cfg);
-    const caps = await client.start();
-    await this.#ensureCatalog(client, cfg);
-    this.#scheduleIdleTimer(cfg.idleTtlMs);
-    return caps;
+    const releaseLease = this.#transport.acquireLease(client);
+    try {
+      const caps = await client.start();
+      await this.#ensureCatalog(client, cfg);
+      this.#scheduleIdleTimer(cfg.idleTtlMs);
+      return caps;
+    } catch (err) {
+      if (isTransportRecycleError(err)) {
+        this.#logger?.warn?.(
+          '[%s] transport_recycled: detaching unhealthy ACP transport after probe error: %s',
+          this.id,
+          err instanceof Error ? err.message : String(err),
+        );
+        await this.#transport.taintAndDetach(client);
+      }
+      throw err;
+    } finally {
+      await releaseLease();
+    }
   }
 
   async *streamTurn(options: GenerateOptions<string>): AsyncGenerator<StreamChunk> {
@@ -652,9 +759,13 @@ export class SessionRuntime {
     let targetRawModelId: string;
     const toolsFp = computeToolsFingerprint(options.tools);
     const systemPrompt = extractSystemPrompt(options.messages, options.system);
+    let leasedClient: AcpWorkerClient | undefined;
+    let releaseTurnLease: (() => Promise<void>) | undefined;
 
     try {
       const client = await this.#ensureClient(cfg);
+      leasedClient = client;
+      releaseTurnLease = this.#transport.acquireLease(client);
 
       const turnStartedAt = Date.now();
       let sessionOpMs = 0;
@@ -780,6 +891,7 @@ export class SessionRuntime {
       options.signal?.addEventListener('abort', onAbort, { once: true });
 
       let delivered = false;
+      let createdFreshSessionId: string | undefined;
       try {
         if (syncPlan.kind === 'resolve-pending-tools' && this.#inFlightPrompt) {
           if (!this.#activeRawModelId) throw new Error('Missing active model for pending prompt');
@@ -843,6 +955,7 @@ export class SessionRuntime {
           if (!incremental) {
             const openT0 = Date.now();
             fresh = await this.#openFreshSession(client, endpoint, cfg);
+            createdFreshSessionId = fresh.sessionId;
             const openMs = Date.now() - openT0;
             sessionOpMs += openMs;
             if (openMs >= SLOW_SESSION_START_MS) {
@@ -948,6 +1061,7 @@ export class SessionRuntime {
                 if (loadedFreshSession && !this.#activeAcpSessionId) {
                   await client.closeSession(freshSessionId).catch(() => {});
                 }
+                await this.#cleanupDisposableDb(freshSessionId, 'failed_sqlite_rebuild');
                 if (options.signal?.aborted) {
                   throw options.signal.reason ?? sqliteErr;
                 }
@@ -993,6 +1107,7 @@ export class SessionRuntime {
                   queue.push({ kind: 'tool-batch', calls });
                 });
                 const fallbackFresh = await this.#openFreshSession(client, endpoint, cfg);
+                createdFreshSessionId = fallbackFresh.sessionId;
                 targetRawModelId = await this.#selectModel(client, options, cfg, fallbackFresh);
                 promptParts = fallback.parts;
               }
@@ -1019,19 +1134,7 @@ export class SessionRuntime {
             promptParts,
             cfg.requestTimeoutMs > 0 ? cfg.requestTimeoutMs : undefined,
           );
-          this.#inFlightPrompt = promptPromise;
-          promptPromise.then(
-            () => {
-              if (this.#inFlightPrompt === promptPromise) {
-                this.#inFlightPrompt = undefined;
-              }
-            },
-            () => {
-              if (this.#inFlightPrompt === promptPromise) {
-                this.#inFlightPrompt = undefined;
-              }
-            },
-          );
+          this.#trackInFlightPrompt(client, promptPromise);
           this.#attachPromptCompletion(promptPromise, queue);
         }
 
@@ -1302,19 +1405,7 @@ export class SessionRuntime {
                 continuationParts,
                 cfg.requestTimeoutMs > 0 ? cfg.requestTimeoutMs : undefined,
               );
-              this.#inFlightPrompt = retryPromise;
-              retryPromise.then(
-                () => {
-                  if (this.#inFlightPrompt === retryPromise) {
-                    this.#inFlightPrompt = undefined;
-                  }
-                },
-                () => {
-                  if (this.#inFlightPrompt === retryPromise) {
-                    this.#inFlightPrompt = undefined;
-                  }
-                },
-              );
+              this.#trackInFlightPrompt(client, retryPromise);
               this.#attachPromptCompletion(retryPromise, queue);
               continue;
             }
@@ -1388,12 +1479,22 @@ export class SessionRuntime {
         const activeSidAtExit = this.#activeAcpSessionId;
         const shouldInvalidateDiverged =
           agyCheckpointDiverged && (!this.hasPendingToolTurn || !delivered);
+        let disposableCleanupReason: string | undefined;
         if (options.purpose === 'compaction') {
           this.#invalidateAcpSession(activeSidAtExit, 'compaction_session_consumed');
           this.#divergedInFlightSessionId = undefined;
+          disposableCleanupReason = 'compaction_session_consumed';
         } else if (shouldInvalidateDiverged) {
           this.#invalidateAcpSession(activeSidAtExit, 'agy_checkpoint_diverged');
           this.#divergedInFlightSessionId = undefined;
+          disposableCleanupReason = 'agy_checkpoint_diverged';
+        } else if (
+          isEphemeral &&
+          (syncPlan.kind === 'cold-full-replay' || this.hasPendingToolTurn) &&
+          createdFreshSessionId &&
+          createdFreshSessionId === activeSidAtExit
+        ) {
+          disposableCleanupReason = 'ephemeral_fresh_session';
         }
         if (
           !delivered ||
@@ -1404,9 +1505,25 @@ export class SessionRuntime {
           endpoint.dispose();
           this.#endpoint = undefined;
           await this.#abortInFlightTurn(true);
+          if (disposableCleanupReason && activeSidAtExit) {
+            await this.#cleanupDisposableDb(activeSidAtExit, disposableCleanupReason);
+          }
         }
       }
+    } catch (err) {
+      if (leasedClient && isTransportRecycleError(err, options.signal)) {
+        this.#logger?.warn?.(
+          '[%s] transport_recycled: detaching unhealthy ACP transport after error: %s',
+          this.id,
+          err instanceof Error ? err.message : String(err),
+        );
+        await this.#transport.taintAndDetach(leasedClient);
+      }
+      throw err;
     } finally {
+      if (releaseTurnLease) {
+        await releaseTurnLease();
+      }
       this.#busy = false;
       this.#lastUsedAt = Date.now();
       this.#scheduleIdleTimer(cfg.idleTtlMs);
@@ -1419,23 +1536,55 @@ export class SessionRuntime {
     this.#endpoint = undefined;
     this.#inFlightTurnUsage = undefined;
     this.#inFlightPrompt = undefined;
+    const promptLease = this.#inFlightPromptLease;
+    this.#inFlightPromptLease = undefined;
     const sessionId = this.#activeAcpSessionId;
+    const ownedDisposableSid = this.#ownedDisposableSessionId;
     this.#clearActiveSessionState();
+    this.#ownedDisposableSessionId = undefined;
     this.#invalidatedAcpSessionIds.clear();
     this.#divergedInFlightSessionId = undefined;
     const client = this.#client;
     this.#client = undefined;
     if (sessionId) await client?.closeSession(sessionId);
+    if (promptLease) await promptLease();
+    if (this.#disposableSlot && sessionId && sessionId === ownedDisposableSid) {
+      await this.#cleanupDisposableDb(sessionId, 'disposable_slot_closed');
+    }
     if (this.#ownsTransport) await this.#transport.dispose();
   }
 
+  #trackInFlightPrompt(client: AcpWorkerClient, promptPromise: Promise<AcpPromptResponse>): void {
+    const prevLease = this.#inFlightPromptLease;
+    this.#inFlightPrompt = promptPromise;
+    const nextLease = this.#transport.acquireLease(client);
+    this.#inFlightPromptLease = nextLease;
+    if (prevLease) void prevLease();
+    const onSettled = () => {
+      if (this.#inFlightPrompt === promptPromise) {
+        this.#inFlightPrompt = undefined;
+      }
+      if (this.#inFlightPromptLease === nextLease) {
+        this.#inFlightPromptLease = undefined;
+      }
+      void nextLease();
+    };
+    promptPromise.then(onSettled, onSettled);
+  }
+
   async #ensureClient(cfg: ResolvedAgyAcpConfig): Promise<AcpWorkerClient> {
+    if (this.hasPendingToolTurn && this.#client?.alive) {
+      return this.#client;
+    }
     const client = await this.#transport.get(cfg);
     if (client !== this.#client) {
       this.#endpoint?.dispose();
       this.#endpoint = undefined;
       this.#clearActiveSessionState();
       this.#inFlightPrompt = undefined;
+      const oldLease = this.#inFlightPromptLease;
+      this.#inFlightPromptLease = undefined;
+      if (oldLease) await oldLease();
       this.#inFlightTurnUsage = undefined;
       this.#client = client;
     }
@@ -1447,6 +1596,15 @@ export class SessionRuntime {
     this.#endpoint = await this.#mcpBridge.createSessionEndpoint({
       maxToolOutputBytes: cfg.maxToolOutputBytes,
       batchWindowMs: cfg.batchWindowMs,
+      onCallDisconnected: (info) => {
+        this.#logger?.warn?.(
+          '[%s] mcp_tool_call_disconnected: tool=%s callId=%s after %dms (will rebuild trajectory when tool finishes)',
+          this.id,
+          info.toolName,
+          info.toolCallId,
+          info.pendingMs,
+        );
+      },
     });
     return this.#endpoint;
   }
@@ -1467,6 +1625,9 @@ export class SessionRuntime {
     });
 
     this.#activeAcpSessionId = created.sessionId;
+    if (this.#disposableSlot) {
+      this.#ownedDisposableSessionId = created.sessionId;
+    }
     this.#activeRawModelId = created.currentModelId;
     return created;
   }
@@ -1478,6 +1639,7 @@ export class SessionRuntime {
       if (probe.availableModels.length) this.#catalog.update(probe.availableModels, probe.tier);
     } finally {
       await client.closeSession(probe.sessionId);
+      await this.#cleanupDisposableDb(probe.sessionId, 'catalog_probe');
     }
   }
 
@@ -1537,11 +1699,16 @@ export class SessionRuntime {
     }
     this.#inFlightTurnUsage = undefined;
     this.#inFlightPrompt = undefined;
+    const promptLease = this.#inFlightPromptLease;
+    this.#inFlightPromptLease = undefined;
     if (closeExistingSession || !settledInTime) {
       if (this.#activeAcpSessionId && this.#client?.alive) {
         await this.#client.closeSession(this.#activeAcpSessionId);
       }
       this.#clearActiveSessionState();
+    }
+    if (promptLease) {
+      await promptLease();
     }
   }
 
@@ -1616,7 +1783,12 @@ export class AgyWorkerPool {
   }
 
   async #probeCatalog(): Promise<void> {
-    const probe = new SessionRuntime({ ...this.#opts, transport: this.#transport, id: 'catalog' });
+    const probe = new SessionRuntime({
+      ...this.#opts,
+      transport: this.#transport,
+      disposable: true,
+      id: 'catalog',
+    });
     try {
       await probe.probeCatalog();
     } finally {
@@ -1653,7 +1825,10 @@ export class AgyWorkerPool {
     let slot = this.#sessions.get(key);
     if (!slot) {
       slot = new SessionRuntime({
-        ...this.#opts, transport: this.#transport, id: String(key),
+        ...this.#opts,
+        transport: this.#transport,
+        disposable: typeof key === 'symbol',
+        id: String(key),
         onIdle: () => { this.#sessions.delete(key); },
       });
       this.#sessions.set(key, slot);

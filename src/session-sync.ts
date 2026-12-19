@@ -1095,7 +1095,19 @@ export function planSessionSync(opts: {
 
   const priorSystemPrompt = extractSystemPrompt(messages, opts.explicitSystem, anchorIdx + 1);
 
-  if (isWarmSession && !toolsChanged) {
+  const anchorHadToolCalls = messages[anchorIdx]!.content.some(
+    (block) => block.type === 'tool-call',
+  );
+  const tailHasNewUserTurn = tailMessages.some(
+    (m) => m.role === 'user' && !isAmbientContextMessage(m),
+  );
+
+  // Never send a plain-text warm-incremental prompt onto an anchor that emitted tool calls
+  // without live pending MCP callbacks (e.g. agy's MCP HTTP call timed out/disconnected while
+  // DSH was executing a long tool). If there is a new user turn, fall through to
+  // `resume-incremental` to repair the SQLite tail in place; if only tool results remain,
+  // fall through to `cold-full-replay` to rebuild the completed (tool-call, tool-result) steps.
+  if (isWarmSession && !toolsChanged && !anchorHadToolCalls) {
     return {
       kind: 'warm-incremental',
       tailMessages,
@@ -1109,7 +1121,7 @@ export function planSessionSync(opts: {
   // per-session worker and reloads the same `acpSessionId` with the updated MCP catalog.
   // If a prior tool turn was aborted and a new user turn follows, we still resume the exact same
   // `acpSessionId` after repairing the aborted SQLite tail in-place (preserving KV cache!).
-  // Only a crashed mid-tool turn awaiting its own live tool resolution (no new user turn yet)
+  // Only a crashed/disconnected mid-tool turn awaiting its own tool resolution (no new user turn yet)
   // requires rebuilding the trajectory.
   const sameOrLegacyDshSession =
     !anchorReplay?.dshSessionId || anchorReplay.dshSessionId === opts.dshSessionId;
@@ -1121,13 +1133,6 @@ export function planSessionSync(opts: {
   const candidateInvalidated =
     isInvalidated(opts.activeAcpSessionId) || isInvalidated(candidateAcpSessionId);
   const resumableAcpSessionId = candidateInvalidated ? undefined : candidateAcpSessionId;
-
-  const anchorHadToolCalls = messages[anchorIdx]!.content.some(
-    (block) => block.type === 'tool-call',
-  );
-  const tailHasNewUserTurn = tailMessages.some(
-    (m) => m.role === 'user' && !isAmbientContextMessage(m),
-  );
 
   if (
     resumableAcpSessionId &&
@@ -1147,8 +1152,10 @@ export function planSessionSync(opts: {
     kind: 'cold-full-replay',
     reason: candidateInvalidated
       ? 'acp-session-invalidated'
-      : toolsChanged
-        ? 'tool-declarations-changed'
-        : 'worker-restarted-without-resume',
+      : anchorHadToolCalls && !tailHasNewUserTurn
+        ? 'disconnected-tool-turn'
+        : toolsChanged
+          ? 'tool-declarations-changed'
+          : 'worker-restarted-without-resume',
   };
 }

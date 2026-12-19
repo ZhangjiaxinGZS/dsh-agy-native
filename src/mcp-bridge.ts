@@ -94,6 +94,12 @@ interface JsonRpcRequest {
   params?: Record<string, unknown>;
 }
 
+export interface DisconnectedMcpToolCallInfo {
+  toolCallId: string;
+  toolName: string;
+  pendingMs: number;
+}
+
 /** Per-ACP-session tool registration handle on the shared loopback MCP server. */
 export class McpSessionEndpoint {
   readonly token: string;
@@ -102,6 +108,7 @@ export class McpSessionEndpoint {
   readonly #maxToolOutputBytes: number;
   readonly #batchWindowMs: number;
   readonly #onDispose: () => void;
+  readonly #onCallDisconnected?: (info: DisconnectedMcpToolCallInfo) => void;
 
   #tools: readonly ToolSchema[] = [];
   #mcpToDsh = new Map<string, ToolSchema>();
@@ -119,12 +126,14 @@ export class McpSessionEndpoint {
     maxToolOutputBytes: number;
     batchWindowMs: number;
     onDispose: () => void;
+    onCallDisconnected?: (info: DisconnectedMcpToolCallInfo) => void;
   }) {
     this.token = opts.token;
     this.#url = opts.url;
     this.#maxToolOutputBytes = opts.maxToolOutputBytes;
     this.#batchWindowMs = opts.batchWindowMs;
     this.#onDispose = opts.onDispose;
+    this.#onCallDisconnected = opts.onCallDisconnected;
   }
 
   /** ACP `session/new` / `session/load` MCP server descriptor (loopback HTTP). */
@@ -347,6 +356,11 @@ export class McpSessionEndpoint {
           settled = true;
           this.#pendingById.delete(toolCallId);
           this.#dispatchedIds.delete(toolCallId);
+          this.#onCallDisconnected?.({
+            toolCallId,
+            toolName: schema.name,
+            pendingMs: Math.max(0, Date.now() - pending.receivedAt),
+          });
         }
       });
 
@@ -420,6 +434,7 @@ export class LoopbackMcpBridge {
   async createSessionEndpoint(opts: {
     maxToolOutputBytes: number;
     batchWindowMs: number;
+    onCallDisconnected?: (info: DisconnectedMcpToolCallInfo) => void;
   }): Promise<McpSessionEndpoint> {
     const url = await this.ensureStarted();
     const token = crypto.randomBytes(24).toString('hex');
@@ -431,6 +446,7 @@ export class LoopbackMcpBridge {
       onDispose: () => {
         this.#endpoints.delete(token);
       },
+      onCallDisconnected: opts.onCallDisconnected,
     });
     this.#endpoints.set(token, endpoint);
     return endpoint;

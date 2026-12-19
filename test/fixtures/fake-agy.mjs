@@ -101,7 +101,7 @@ function send(obj) {
   process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...obj }) + '\n');
 }
 
-async function callMcp(mcpServer, method, params) {
+async function callMcp(mcpServer, method, params, signal) {
   const headers = { 'content-type': 'application/json' };
   for (const h of mcpServer.headers ?? []) {
     headers[h.name] = h.value;
@@ -110,6 +110,7 @@ async function callMcp(mcpServer, method, params) {
     method: 'POST',
     headers,
     body: JSON.stringify({ jsonrpc: '2.0', id: Math.floor(Math.random() * 1e6), method, params }),
+    ...(signal ? { signal } : {}),
   });
   return resp.json();
 }
@@ -833,6 +834,100 @@ rl.on('line', async (line) => {
         },
       });
       return;
+    } else if (textJoined.includes('CALL_TOOL_THEN_DROP_MCP') && sess.mcpServer) {
+      // Simulate agy's MCP HTTP client timing out and closing the TCP socket while DSH is still executing a long tool.
+      appendFakeDbStep(sessionId, 14, 3, Buffer.from(textJoined, 'utf8'));
+      appendFakeDbStep(sessionId, 15, 3, fakeToolCallPlannerPayload());
+      const ac = new AbortController();
+      const dropTimer = setTimeout(() => ac.abort(new Error('Simulated MCP HTTP timeout')), 45);
+      try {
+        await callMcp(sess.mcpServer, 'tools/call', {
+          name: 'get_left',
+          arguments: { q: 'long-build' },
+        }, ac.signal);
+      } catch {
+        // Expected: HTTP socket closed before DSH finished executing the tool
+      } finally {
+        clearTimeout(dropTimer);
+      }
+      send({
+        method: 'session/update',
+        params: {
+          sessionId,
+          update: {
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: 'Tool timed out in agy' },
+          },
+        },
+      });
+    } else if (textJoined.includes('SIMULATE_UNAUTHENTICATED')) {
+      send({
+        method: 'session/update',
+        params: {
+          sessionId,
+          update: {
+            sessionUpdate: 'agent_message_chunk',
+            content: {
+              type: 'text',
+              text: '⚠ API error (attempt 1): UNAUTHENTICATED (code 401): Token expired',
+            },
+          },
+        },
+      });
+      return;
+    } else if (textJoined.includes('SIMULATE_429_QUOTA')) {
+      send({
+        method: 'session/update',
+        params: {
+          sessionId,
+          update: {
+            sessionUpdate: 'agent_message_chunk',
+            content: {
+              type: 'text',
+              text: '⚠ API error (attempt 1): RESOURCE_EXHAUSTED (code 429): Quota exceeded',
+            },
+          },
+        },
+      });
+      return;
+    } else if (textJoined.includes('SLOW_STREAM_TEXT')) {
+      send({
+        method: 'session/update',
+        params: {
+          sessionId,
+          update: {
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: `SlowStart=${process.pid}:` },
+          },
+        },
+      });
+      await new Promise((r) => setTimeout(r, 220));
+      send({
+        method: 'session/update',
+        params: {
+          sessionId,
+          update: {
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: `SlowDone=${sessionId}` },
+          },
+        },
+      });
+    } else if (textJoined.includes('CALL_SLOW_TOOL_FOR_DRAIN') && sess.mcpServer) {
+      const r = await callMcp(sess.mcpServer, 'tools/call', {
+        name: 'get_left',
+        arguments: { q: 'drain-tool' },
+      });
+      const text = r?.result?.content?.map((c) => c.text).join('') ?? 'MISSING';
+      send({
+        method: 'session/update',
+        params: {
+          sessionId,
+          update: {
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: `DrainToolPid=${process.pid} Result=${text}` },
+          },
+        },
+      });
     } else if (textJoined.includes('CALL_SPARSE_USAGE_LOOP') && sess.mcpServer) {
       // Simulate 3 tool steps where `agy` omits intermediate `usage_update` frames completely!
       for (let i = 1; i <= 3; i++) {
