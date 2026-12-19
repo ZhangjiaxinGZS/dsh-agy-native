@@ -2344,3 +2344,206 @@ test('Boundary 4: aborted purpose="compaction" invalidates session so DSH retry 
     fs.rmSync(tmpCache, { recursive: true, force: true });
   }
 });
+
+test('Boundary 7: 6 concurrent sessions with interleaved parallel tools, silent CHECKPOINT, aborted compaction, ephemeral overlap, and mid-flight abort stay strictly isolated', { timeout: 20000 }, async () => {
+  const tmpCache = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-concurrency-stress-'));
+  const cfg = resolveAgyAcpConfig({
+    agyPath: FAKE_AGY_PATH,
+    batchWindowMs: 20,
+    cacheDir: tmpCache,
+  });
+  const warnings = [];
+  const adapter = new AgyAcpAdapter({
+    getConfig: () => cfg,
+    logger: { warn: (...args) => warnings.push(args.join(' ')) },
+  });
+
+  const tools = [
+    { name: 'get_left', description: 'Left', parameters: { type: 'object', properties: { q: { type: 'string' } } } },
+    { name: 'get_right', description: 'Right', parameters: { type: 'object', properties: { q: { type: 'string' } } } },
+  ];
+
+  async function runToolSession(dshSessionId, tag) {
+    const u1 = { id: `u-${tag}-1`, role: 'user', content: [{ type: 'text', text: `CALL_PARALLEL_TOOLS for ${tag}` }], source: { kind: 'user' } };
+    const s1 = await collectChunks(adapter.stream({
+      provider: 'agy-acp', model: 'gemini-4-carbon', sessionId: dshSessionId, messages: [u1], tools,
+    }));
+    const s1Finish = s1.find((c) => c.type === 'finish');
+    assert.equal(s1Finish.reason.kind, 'tool-calls');
+    const tcBlocks = s1.filter((c) => c.type === 'block-end' && c.block.type === 'tool-call').map((c) => c.block);
+    assert.equal(tcBlocks.length, 2);
+    const a1 = {
+      id: `a-${tag}-1`, role: 'assistant', content: tcBlocks,
+      source: { provider: 'agy-acp', model: 'gemini-4-carbon', replayState: s1Finish.replayState },
+    };
+    const tr1 = { id: `tr-${tag}-1`, role: 'tool', toolCallId: tcBlocks[0].id, content: [{ type: 'text', text: `${tag}_L` }], source: { kind: 'tool' } };
+    const tr2 = { id: `tr-${tag}-2`, role: 'tool', toolCallId: tcBlocks[1].id, content: [{ type: 'text', text: `${tag}_R` }], source: { kind: 'tool' } };
+    const s2 = await collectChunks(adapter.stream({
+      provider: 'agy-acp', model: 'gemini-4-carbon', sessionId: dshSessionId, messages: [u1, a1, tr1, tr2], tools,
+    }));
+    const s2Finish = s2.find((c) => c.type === 'finish');
+    const s2Text = s2.find((c) => c.type === 'block-end' && c.block.type === 'text').block.text;
+    assert.equal(s2Text, `Combined=${tag}_L+${tag}_R`);
+    const sid1 = s2Finish.replayState.response.acpSessionId;
+    const a2 = {
+      id: `a-${tag}-2`, role: 'assistant', content: [{ type: 'text', text: s2Text }],
+      source: { provider: 'agy-acp', model: 'gemini-4-carbon', replayState: s2Finish.replayState },
+    };
+
+    // Follow-up warm turn must stay on the EXACT same ACP session despite sibling invalidations/aborts!
+    const u2 = { id: `u-${tag}-2`, role: 'user', content: [{ type: 'text', text: `ECHO_PROMPT warm follow-up ${tag}` }], source: { kind: 'user' } };
+    const t2 = await collectChunks(adapter.stream({
+      provider: 'agy-acp', model: 'gemini-4-carbon', sessionId: dshSessionId, messages: [u1, a1, tr1, tr2, a2, u2], tools,
+    }));
+    const t2Finish = t2.find((c) => c.type === 'finish');
+    assert.equal(
+      t2Finish.replayState.response.acpSessionId,
+      sid1,
+      `Healthy concurrent session ${tag} must remain warm on its original ACP session`,
+    );
+    return sid1;
+  }
+
+  async function runSilentCheckpointSession() {
+    const sid = 'dsh-conc-s3-cp';
+    const u1 = { id: 'u-s3-1', role: 'user', content: [{ type: 'text', text: 'SET_HIGH_BASELINE' }], source: { kind: 'user' } };
+    const t1 = await collectChunks(adapter.stream({
+      provider: 'agy-acp', model: 'gemini-4-carbon', sessionId: sid, messages: [u1], tools,
+    }));
+    const t1Finish = t1.find((c) => c.type === 'finish');
+    const origSid = t1Finish.replayState.response.acpSessionId;
+    const a1 = {
+      id: 'a-s3-1', role: 'assistant',
+      content: t1.filter((c) => c.type === 'block-end').map((c) => c.block),
+      source: { provider: 'agy-acp', model: 'gemini-4-carbon', replayState: t1Finish.replayState },
+    };
+    const u2 = { id: 'u-s3-2', role: 'user', content: [{ type: 'text', text: 'TRIGGER_AGY_CHECKPOINT' }], source: { kind: 'user' } };
+    const t2 = await collectChunks(adapter.stream({
+      provider: 'agy-acp', model: 'gemini-4-carbon', sessionId: sid, messages: [u1, a1, u2], tools,
+    }));
+    const t2Finish = t2.find((c) => c.type === 'finish');
+    const a2 = {
+      id: 'a-s3-2', role: 'assistant',
+      content: t2.filter((c) => c.type === 'block-end').map((c) => c.block),
+      source: { provider: 'agy-acp', model: 'gemini-4-carbon', replayState: t2Finish.replayState },
+    };
+    const u3 = { id: 'u-s3-3', role: 'user', content: [{ type: 'text', text: 'ECHO_PROMPT s3 post-checkpoint' }], source: { kind: 'user' } };
+    const t3 = await collectChunks(adapter.stream({
+      provider: 'agy-acp', model: 'gemini-4-carbon', sessionId: sid, messages: [u1, a1, u2, a2, u3], tools,
+    }));
+    const newSid = t3.find((c) => c.type === 'finish').replayState.response.acpSessionId;
+    assert.notEqual(newSid, origSid, 'S3 must rebuild after silent CHECKPOINT');
+    return newSid;
+  }
+
+  async function runAbortedCompactionSession() {
+    const sid = 'dsh-conc-s4-comp';
+    const u1 = { id: 'u-s4-1', role: 'user', content: [{ type: 'text', text: 'ECHO_PROMPT s4 base' }], source: { kind: 'user' } };
+    const t1 = await collectChunks(adapter.stream({
+      provider: 'agy-acp', model: 'gemini-4-carbon', sessionId: sid, messages: [u1], tools,
+    }));
+    const t1Finish = t1.find((c) => c.type === 'finish');
+    const warmSid = t1Finish.replayState.response.acpSessionId;
+    const a1 = {
+      id: 'a-s4-1', role: 'assistant',
+      content: t1.filter((c) => c.type === 'block-end').map((c) => c.block),
+      source: { provider: 'agy-acp', model: 'gemini-4-carbon', replayState: t1Finish.replayState },
+    };
+    const ac = new AbortController();
+    setTimeout(() => ac.abort(new Error('S4 compaction aborted')), 40);
+    await assert.rejects(
+      collectChunks(adapter.stream({
+        provider: 'agy-acp', model: 'gemini-4-carbon', sessionId: sid, purpose: 'compaction',
+        messages: [u1, a1, { role: 'user', content: [{ type: 'text', text: 'SLOW_COMPACTION_FOR_ABORT' }] }],
+        tools, signal: ac.signal,
+      })),
+      /S4 compaction aborted/,
+    );
+    const u2 = { id: 'u-s4-2', role: 'user', content: [{ type: 'text', text: 'ECHO_PROMPT s4 recovery' }], source: { kind: 'user' } };
+    const t2 = await collectChunks(adapter.stream({
+      provider: 'agy-acp', model: 'gemini-4-carbon', sessionId: sid, messages: [u1, a1, u2], tools,
+    }));
+    const newSid = t2.find((c) => c.type === 'finish').replayState.response.acpSessionId;
+    assert.notEqual(newSid, warmSid, 'S4 must rebuild after aborted compaction');
+    return newSid;
+  }
+
+  async function runEphemeralOverlapSession() {
+    const sid = 'dsh-conc-s5-eph';
+    const u1 = { id: 'u-s5-1', role: 'user', content: [{ type: 'text', text: 'ECHO_PROMPT s5 init' }], source: { kind: 'user' } };
+    const t1 = await collectChunks(adapter.stream({
+      provider: 'agy-acp', model: 'gemini-4-carbon', sessionId: sid, messages: [u1], tools,
+    }));
+    const t1Finish = t1.find((c) => c.type === 'finish');
+    const warmSid = t1Finish.replayState.response.acpSessionId;
+    const a1 = {
+      id: 'a-s5-1', role: 'assistant',
+      content: t1.filter((c) => c.type === 'block-end').map((c) => c.block),
+      source: { provider: 'agy-acp', model: 'gemini-4-carbon', replayState: t1Finish.replayState },
+    };
+    // Fire a main turn AND an overlapping ephemeral query on the SAME sessionId concurrently!
+    const [mainRes, ephRes] = await Promise.all([
+      collectChunks(adapter.stream({
+        provider: 'agy-acp', model: 'gemini-4-carbon', sessionId: sid,
+        messages: [u1, a1, { id: 'u-s5-2', role: 'user', content: [{ type: 'text', text: 'SLOW_COMPACTION_FOR_ABORT' }], source: { kind: 'user' } }],
+        tools,
+      })),
+      (async () => {
+        await new Promise((r) => setTimeout(r, 20));
+        return collectChunks(adapter.stream({
+          provider: 'agy-acp', model: 'gemini-4-carbon', sessionId: sid, purpose: 'ephemeral',
+          messages: [u1, a1, { id: 'eph-s5', role: 'user', content: [{ type: 'text', text: 'ECHO_PROMPT s5 ephemeral overlap' }], source: { kind: 'whisper' } }],
+          tools,
+        }));
+      })(),
+    ]);
+    assert.equal(mainRes.find((c) => c.type === 'finish').replayState.response.acpSessionId, warmSid);
+    assert.notEqual(
+      ephRes.find((c) => c.type === 'finish').replayState.response.acpSessionId,
+      warmSid,
+      'Overlapping ephemeral request while main session is locked must isolate onto its own temporary slot',
+    );
+    return warmSid;
+  }
+
+  async function runAbortedMainSession() {
+    const sid = 'dsh-conc-s6-abort';
+    const ac = new AbortController();
+    setTimeout(() => ac.abort(new Error('S6 main aborted')), 30);
+    await assert.rejects(
+      collectChunks(adapter.stream({
+        provider: 'agy-acp', model: 'gemini-4-carbon', sessionId: sid,
+        messages: [{ id: 'u-s6-1', role: 'user', content: [{ type: 'text', text: 'SLOW_COMPACTION_FOR_ABORT' }], source: { kind: 'user' } }],
+        tools, signal: ac.signal,
+      })),
+      /S6 main aborted/,
+    );
+    // Recover cleanly on next turn
+    const t2 = await collectChunks(adapter.stream({
+      provider: 'agy-acp', model: 'gemini-4-carbon', sessionId: sid,
+      messages: [{ id: 'u-s6-2', role: 'user', content: [{ type: 'text', text: 'ECHO_PROMPT s6 ok' }], source: { kind: 'user' } }],
+      tools,
+    }));
+    const t2Finish = t2.find((c) => c.type === 'finish');
+    assert.equal(t2Finish.reason.kind, 'stop');
+    return t2Finish.replayState.response.acpSessionId;
+  }
+
+  try {
+    const sids = await Promise.all([
+      runToolSession('dsh-conc-s1', 'S1'),
+      runToolSession('dsh-conc-s2', 'S2'),
+      runSilentCheckpointSession(),
+      runAbortedCompactionSession(),
+      runEphemeralOverlapSession(),
+      runAbortedMainSession(),
+    ]);
+    // All 6 concurrent sessions must have completely distinct final ACP session IDs!
+    assert.equal(new Set(sids).size, 6, `All 6 concurrent sessions must keep distinct ACP session IDs, got: ${JSON.stringify(sids)}`);
+    assert.ok(warnings.some((w) => w.includes('agy_checkpoint_diverged')));
+    assert.ok(warnings.some((w) => w.includes('compaction_session_consumed')));
+  } finally {
+    await adapter.dispose();
+    fs.rmSync(tmpCache, { recursive: true, force: true });
+  }
+});
