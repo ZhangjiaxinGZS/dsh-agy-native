@@ -121,6 +121,14 @@ export interface AgyReplayMetadata {
   baselineUpdatedAt?: number;
 }
 
+/** Optional structured logger (e.g. Cordis `ctx.logger('dsh-agy-native')`). */
+export interface AgyAdapterLogger {
+  debug?(message: string, ...args: unknown[]): void;
+  info?(message: string, ...args: unknown[]): void;
+  warn?(message: string, ...args: unknown[]): void;
+  error?(message: string, ...args: unknown[]): void;
+}
+
 /** Resolved runtime configuration for `AgyAcpAdapter`. */
 export interface ResolvedAgyAcpConfig {
   providerId: string;

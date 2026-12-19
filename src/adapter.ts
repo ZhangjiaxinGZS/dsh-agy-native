@@ -9,7 +9,7 @@ import {
 import { AgyModelCatalog } from './catalog.js';
 import { LoopbackMcpBridge } from './mcp-bridge.js';
 import type { ImageBytesLoader } from './session-sync.js';
-import type { ResolvedAgyAcpConfig } from './types.js';
+import type { AgyAdapterLogger, ResolvedAgyAcpConfig } from './types.js';
 import { AgyWorkerPool } from './worker-pool.js';
 
 /**
@@ -30,6 +30,7 @@ export class AgyAcpAdapter extends LlmAdapter {
     catalog?: AgyModelCatalog;
     mcpBridge?: LoopbackMcpBridge;
     loadImage?: ImageBytesLoader;
+    logger?: AgyAdapterLogger;
     onCatalogError?: (error: string | undefined) => void;
     onTierUpdated?: (tierName: string | undefined) => void;
   }) {
@@ -51,6 +52,7 @@ export class AgyAcpAdapter extends LlmAdapter {
       mcpBridge: this.#mcpBridge,
       catalog: this.#catalog,
       loadImage: opts.loadImage,
+      logger: opts.logger,
     });
   }
 

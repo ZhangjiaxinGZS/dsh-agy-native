@@ -59,9 +59,15 @@ export function apply(ctx: Context, config: RawPluginConfig = {}): void {
     };
   };
 
+  const logger =
+    typeof (ctx as unknown as { logger?: (name: string) => unknown }).logger === 'function'
+      ? (ctx as unknown as { logger: (name: string) => import('./types.js').AgyAdapterLogger }).logger(name)
+      : undefined;
+
   const adapter = new AgyAcpAdapter({
     getConfig: settings,
     loadImage,
+    logger,
     onCatalogError: (err) => {
       if (disposed) return;
       if (err !== lastError) {

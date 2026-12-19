@@ -217,6 +217,13 @@ rl.on('line', async (line) => {
     }
     const existing = sessions.get(sessionId);
     const loadedDbSteps = readFakeTrajectoryDbSteps(sessionId) ?? existing?.dbSteps ?? [];
+    if (process.env.FAKE_AGY_FAIL_HYDRATED_LOAD === '1' && loadedDbSteps.length > 0) {
+      send({
+        id: msg.id,
+        error: { code: -32099, message: 'Incompatible trajectory schema (simulated agy upgrade)' },
+      });
+      return;
+    }
     sessions.set(sessionId, {
       mcpServer: msg.params?.mcpServers?.[0] ?? existing?.mcpServer,
       modelId: existing?.modelId ?? 'gemini-4-carbon-medium',
@@ -280,6 +287,73 @@ rl.on('line', async (line) => {
           },
         },
       });
+    }
+
+    if (textJoined.includes('SET_HIGH_BASELINE')) {
+      send({
+        method: 'session/update',
+        params: {
+          sessionId,
+          update: { sessionUpdate: 'usage_update', used: 40_000, size: 1_048_576 },
+        },
+      });
+      send({
+        method: 'session/update',
+        params: {
+          sessionId,
+          update: {
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: `HighBaseline Session=${sessionId} Turn=${sess.prompts}` },
+          },
+        },
+      });
+      send({
+        id: msg.id,
+        result: {
+          stopReason: 'end_turn',
+          usage: {
+            inputTokens: 40_000,
+            outputTokens: 30,
+            cachedReadTokens: 0,
+            totalTokens: 40_030,
+          },
+        },
+      });
+      return;
+    }
+
+    if (textJoined.includes('TRIGGER_AGY_CHECKPOINT')) {
+      // Simulate agy silently running an internal CHECKPOINT that shrinks prompt from 40k -> 10k.
+      send({
+        method: 'session/update',
+        params: {
+          sessionId,
+          update: { sessionUpdate: 'usage_update', used: 10_000, size: 1_048_576 },
+        },
+      });
+      send({
+        method: 'session/update',
+        params: {
+          sessionId,
+          update: {
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: `AfterSilentCheckpoint Session=${sessionId} Turn=${sess.prompts}` },
+          },
+        },
+      });
+      send({
+        id: msg.id,
+        result: {
+          stopReason: 'end_turn',
+          usage: {
+            inputTokens: 10_000,
+            outputTokens: 25,
+            cachedReadTokens: 0,
+            totalTokens: 10_025,
+          },
+        },
+      });
+      return;
     }
 
     if (textJoined.includes('INSPECT_DB_TRAJECTORY')) {

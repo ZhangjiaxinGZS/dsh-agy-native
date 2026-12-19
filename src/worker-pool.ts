@@ -14,8 +14,10 @@ import {
   type McpSessionEndpoint,
 } from './mcp-bridge.js';
 import {
+  MAX_LOSSLESS_PROTOCOL_REPLAY_BYTES,
   buildIncrementalPromptParts,
   buildInitialTurnPromptParts,
+  buildLosslessProtocolReplayParts,
   buildMcpToolResultContent,
   computeHistoryPrefixDigest,
   extractReplayMetadata,
@@ -36,10 +38,14 @@ import type {
   AcpPromptPart,
   AcpPromptResponse,
   AcpPromptUsage,
+  AgyAdapterLogger,
   AgyReplayMetadata,
   PendingMcpToolCall,
   ResolvedAgyAcpConfig,
 } from './types.js';
+
+const MAX_INVALIDATED_ACP_SESSIONS = 64;
+const SLOW_SESSION_START_MS = 10_000;
 
 type TurnQueueEvent =
   | { kind: 'thought'; text: string }
@@ -523,6 +529,8 @@ export class SessionRuntime {
   readonly #mcpBridge: LoopbackMcpBridge;
   readonly #catalog: AgyModelCatalog;
   readonly #loadImage?: ImageBytesLoader;
+  readonly #logger?: AgyAdapterLogger;
+  readonly #invalidatedAcpSessionIds = new Set<string>();
 
   readonly #transport: SharedTransport;
   readonly #ownsTransport: boolean;
@@ -550,6 +558,7 @@ export class SessionRuntime {
     mcpBridge: LoopbackMcpBridge;
     catalog: AgyModelCatalog;
     loadImage?: ImageBytesLoader;
+    logger?: AgyAdapterLogger;
   }) {
     this.id = opts.id;
     this.#transport = opts.transport ?? new SharedTransport();
@@ -559,6 +568,24 @@ export class SessionRuntime {
     this.#mcpBridge = opts.mcpBridge;
     this.#catalog = opts.catalog;
     this.#loadImage = opts.loadImage;
+    this.#logger = opts.logger;
+  }
+
+  #invalidateAcpSession(sessionId: string | undefined, reason: string): void {
+    if (!sessionId) return;
+    this.#invalidatedAcpSessionIds.delete(sessionId);
+    this.#invalidatedAcpSessionIds.add(sessionId);
+    while (this.#invalidatedAcpSessionIds.size > MAX_INVALIDATED_ACP_SESSIONS) {
+      const oldest = this.#invalidatedAcpSessionIds.values().next().value;
+      if (oldest === undefined) break;
+      this.#invalidatedAcpSessionIds.delete(oldest);
+    }
+    this.#logger?.warn?.(
+      '[%s] invalidated ACP session %s (%s)',
+      this.id,
+      sessionId,
+      reason,
+    );
   }
 
   get busy(): boolean {
@@ -619,6 +646,11 @@ export class SessionRuntime {
     try {
       const client = await this.#ensureClient(cfg);
 
+      const turnStartedAt = Date.now();
+      let sessionOpMs = 0;
+      let agyCheckpointDiverged = false;
+      const preTurnBaseline = this.#cachedPromptBaseline;
+
       const isEphemeral = options.purpose === 'ephemeral';
       const pendingIds = this.#endpoint?.getDispatchedCallIds() ?? new Set<string>();
       const syncPlan = planSessionSync({
@@ -637,6 +669,7 @@ export class SessionRuntime {
             isEphemeral),
         dshSessionId: options.sessionId,
         purpose: options.purpose,
+        invalidatedAcpSessionIds: this.#invalidatedAcpSessionIds,
       });
 
       const priorWarmSessionId = this.#activeAcpSessionId;
@@ -672,7 +705,17 @@ export class SessionRuntime {
               throw new Error('Repaired session has zero remaining steps');
             }
           }
+          const loadT0 = Date.now();
           await client.loadSession({ sessionId: reloadSessionId, endpoint, cwd: cfg.workingDirectory });
+          sessionOpMs += Date.now() - loadT0;
+          if (sessionOpMs >= SLOW_SESSION_START_MS) {
+            this.#logger?.warn?.(
+              '[%s] slow_session_start: session/load took %dms (sid=%s)',
+              this.id,
+              sessionOpMs,
+              reloadSessionId,
+            );
+          }
           this.#activeAcpSessionId = reloadSessionId;
           this.#activeRawModelId = undefined;
           resumed = true;
@@ -685,7 +728,7 @@ export class SessionRuntime {
         }
       }
       const queue = new AsyncEventQueue<TurnQueueEvent>();
-      const detachBatch = endpoint.onNextBatch((calls) => {
+      let detachBatch = endpoint.onNextBatch((calls) => {
         queue.push({ kind: 'tool-batch', calls });
       });
 
@@ -776,7 +819,21 @@ export class SessionRuntime {
           const incremental = this.#activeAcpSessionId && (
             syncPlan.kind === 'warm-incremental' || (syncPlan.kind === 'resume-incremental' && resumed)
           );
-          const fresh = incremental ? undefined : await this.#openFreshSession(client, endpoint, cfg);
+          let fresh: AcpNewSessionResult | undefined;
+          if (!incremental) {
+            const openT0 = Date.now();
+            fresh = await this.#openFreshSession(client, endpoint, cfg);
+            const openMs = Date.now() - openT0;
+            sessionOpMs += openMs;
+            if (openMs >= SLOW_SESSION_START_MS) {
+              this.#logger?.warn?.(
+                '[%s] slow_session_start: session/new took %dms (sid=%s)',
+                this.id,
+                openMs,
+                fresh.sessionId,
+              );
+            }
+          }
           targetRawModelId = await this.#selectModel(client, options, cfg, fresh);
           if (incremental) {
             restoreBaselineFromAnchor(this.#activeAcpSessionId!);
@@ -827,41 +884,88 @@ export class SessionRuntime {
                   `Cannot rebuild multi-turn history: expected agy SQLite trajectory database at ${dbPath}.`,
                 );
               }
-              await client.closeSession(freshSessionId);
-              this.#clearActiveSessionState();
-              await waitForSqliteWalClear(dbPath);
-              hydrateAgyConversationDb({
-                dbPath,
-                sessionId: freshSessionId,
-                steps: convertedSteps,
-              });
-              await client.loadSession({
-                sessionId: freshSessionId,
-                endpoint,
-                cwd: cfg.workingDirectory,
-              });
-              await client.setModel(freshSessionId, targetRawModelId);
-              this.#activeAcpSessionId = freshSessionId;
-              this.#activeRawModelId = targetRawModelId;
+              try {
+                await client.closeSession(freshSessionId);
+                this.#clearActiveSessionState();
+                await waitForSqliteWalClear(dbPath);
+                hydrateAgyConversationDb({
+                  dbPath,
+                  sessionId: freshSessionId,
+                  steps: convertedSteps,
+                });
+                await client.loadSession({
+                  sessionId: freshSessionId,
+                  endpoint,
+                  cwd: cfg.workingDirectory,
+                });
+                await client.setModel(freshSessionId, targetRawModelId);
+                this.#activeAcpSessionId = freshSessionId;
+                this.#activeRawModelId = targetRawModelId;
 
-              const priorSystemPrompt = extractSystemPrompt(
-                options.messages,
-                options.system,
-                split.historyMessages.length,
-              );
-              promptParts = await buildIncrementalPromptParts({
-                tailMessages: split.tailMessages,
-                priorSystemPrompt,
-                loadImage: this.#loadImage,
-                signal: options.signal,
-                nativeAudioModel: isNativeAudioAgyModel(options.model),
-              });
-              if (options.purpose !== 'compaction') {
-                const routing = formatHarnessGuidelines(
-                  undefined,
-                  routingBridgeToolNames ?? false,
+                const priorSystemPrompt = extractSystemPrompt(
+                  options.messages,
+                  options.system,
+                  split.historyMessages.length,
                 );
-                if (routing) promptParts.unshift({ type: 'text', text: routing });
+                promptParts = await buildIncrementalPromptParts({
+                  tailMessages: split.tailMessages,
+                  priorSystemPrompt,
+                  loadImage: this.#loadImage,
+                  signal: options.signal,
+                  nativeAudioModel: isNativeAudioAgyModel(options.model),
+                });
+                if (options.purpose !== 'compaction') {
+                  const routing = formatHarnessGuidelines(
+                    undefined,
+                    routingBridgeToolNames ?? false,
+                  );
+                  if (routing) promptParts.unshift({ type: 'text', text: routing });
+                }
+              } catch (sqliteErr) {
+                const errMsg = sqliteErr instanceof Error ? sqliteErr.message : String(sqliteErr);
+                const fallback = await buildLosslessProtocolReplayParts({
+                  historyMessages: split.historyMessages,
+                  tailMessages: split.tailMessages,
+                  explicitSystem: options.system,
+                  bridgeToolNames: routingBridgeToolNames ?? false,
+                  loadImage: this.#loadImage,
+                  signal: options.signal,
+                  nativeAudioModel: isNativeAudioAgyModel(options.model),
+                });
+                if (fallback.totalTextBytes > MAX_LOSSLESS_PROTOCOL_REPLAY_BYTES) {
+                  this.#logger?.warn?.(
+                    '[%s] sqlite_rebuild_failed_too_large: %s (%d bytes > %d)',
+                    this.id,
+                    errMsg,
+                    fallback.totalTextBytes,
+                    MAX_LOSSLESS_PROTOCOL_REPLAY_BYTES,
+                  );
+                  throw new Error(
+                    `Cannot rebuild multi-turn history: SQLite trajectory rebuild failed (${errMsg}) and serialized history (${fallback.totalTextBytes} bytes) exceeds lossless ACP limit (${MAX_LOSSLESS_PROTOCOL_REPLAY_BYTES} bytes).`,
+                  );
+                }
+                this.#logger?.warn?.(
+                  '[%s] sqlite_rebuild_fallback: falling back to lossless ACP replay (%d bytes) after error: %s',
+                  this.id,
+                  fallback.totalTextBytes,
+                  errMsg,
+                );
+                if (this.#activeAcpSessionId) {
+                  const staleSid = this.#activeAcpSessionId;
+                  this.#clearActiveSessionState();
+                  await client.closeSession(staleSid).catch(() => {});
+                }
+                endpoint.dispose();
+                this.#endpoint = undefined;
+                endpoint = await this.#ensureEndpoint(cfg);
+                endpoint.setTools(options.tools);
+                detachBatch();
+                detachBatch = endpoint.onNextBatch((calls) => {
+                  queue.push({ kind: 'tool-batch', calls });
+                });
+                const fallbackFresh = await this.#openFreshSession(client, endpoint, cfg);
+                targetRawModelId = await this.#selectModel(client, options, cfg, fallbackFresh);
+                promptParts = fallback.parts;
               }
             } else {
               promptParts = await buildInitialTurnPromptParts({
@@ -1113,6 +1217,16 @@ export class SessionRuntime {
             if (usage) {
               this.#cachedPromptBaseline = nextCachedPromptBaseline;
             }
+            if (
+              options.purpose === undefined &&
+              (Boolean(turnUsage?.compactionDetected) ||
+                (syncPlan.kind !== 'cold-full-replay' &&
+                  preTurnBaseline >= 16_000 &&
+                  nextCachedPromptBaseline > 0 &&
+                  nextCachedPromptBaseline < Math.floor(preTurnBaseline * 0.7)))
+            ) {
+              agyCheckpointDiverged = true;
+            }
 
             // Upstream Gemini occasionally concludes a heavy multi-step tool loop with reasoning
             // followed only by "\n" or "" (`stopReason: 'end_turn'`). `agy`'s built-in empty-output
@@ -1182,6 +1296,26 @@ export class SessionRuntime {
             if (finalUsage) {
               yield { type: 'usage', usage: finalUsage };
             }
+            const promptTotal = finalUsage
+              ? finalUsage.inputTokens +
+                (finalUsage.cacheReadTokens ?? 0) +
+                (finalUsage.cacheWriteTokens ?? 0)
+              : 0;
+            const cacheHitRatio =
+              finalUsage && promptTotal > 0
+                ? Math.round(((finalUsage.cacheReadTokens ?? 0) / promptTotal) * 100) / 100
+                : 0;
+            this.#logger?.debug?.(
+              '[%s] turn complete sync=%s model=%s sid=%s sessionOpMs=%d totalMs=%d prompt=%d cacheHit=%s',
+              this.id,
+              syncPlan.kind,
+              targetRawModelId,
+              this.#activeAcpSessionId ?? '-',
+              sessionOpMs,
+              Date.now() - turnStartedAt,
+              promptTotal,
+              cacheHitRatio,
+            );
 
             const stopReason =
               ev.response.stopReason === 'max_tokens'
@@ -1218,9 +1352,16 @@ export class SessionRuntime {
         detachBatch();
         queue.close();
         if (this.#activeAcpSessionId) client.setStreamCallbacks(this.#activeAcpSessionId);
+        const activeSidAtExit = this.#activeAcpSessionId;
+        if (options.purpose === 'compaction') {
+          this.#invalidateAcpSession(activeSidAtExit, 'compaction_session_consumed');
+        } else if (agyCheckpointDiverged && !this.hasPendingToolTurn) {
+          this.#invalidateAcpSession(activeSidAtExit, 'agy_checkpoint_diverged');
+        }
         if (
           !delivered ||
           options.purpose === 'compaction' ||
+          (agyCheckpointDiverged && !this.hasPendingToolTurn) ||
           (isEphemeral && (syncPlan.kind === 'cold-full-replay' || this.hasPendingToolTurn))
         ) {
           endpoint.dispose();
@@ -1243,6 +1384,7 @@ export class SessionRuntime {
     this.#inFlightPrompt = undefined;
     const sessionId = this.#activeAcpSessionId;
     this.#clearActiveSessionState();
+    this.#invalidatedAcpSessionIds.clear();
     const client = this.#client;
     this.#client = undefined;
     if (sessionId) await client?.closeSession(sessionId);
@@ -1415,6 +1557,7 @@ interface AgyPoolOptions {
   mcpBridge: LoopbackMcpBridge;
   catalog: AgyModelCatalog;
   loadImage?: ImageBytesLoader;
+  logger?: AgyAdapterLogger;
 }
 
 /** Multiplex independent DSH conversations over one long-lived ACP connection. */

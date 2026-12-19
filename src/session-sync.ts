@@ -553,6 +553,12 @@ export async function buildIncrementalPromptParts(opts: {
  * when constructing the upstream model prompt. Keep individual `USER_INPUT` steps safely below it.
  */
 export const MAX_USER_INPUT_STEP_BYTES = 176_000;
+/**
+ * Maximum total UTF-8 text payload for lossless pure-ACP protocol fallback when
+ * native SQLite trajectory hydration or `session/load` fails (safely below agy's
+ * 192,000-byte single-message hard truncation ceiling).
+ */
+export const MAX_LOSSLESS_PROTOCOL_REPLAY_BYTES = 150_000;
 
 function sliceUtf8Head(buf: Buffer, maxBytes: number): string {
   if (maxBytes <= 0) return '';
@@ -625,6 +631,85 @@ export async function buildInitialTurnPromptParts(opts: {
   return parts;
 }
 
+/**
+ * Serialize a multi-turn conversation into a single lossless ACP prompt payload
+ * used ONLY as an emergency fallback when `agy`'s private SQLite trajectory
+ * hydration or `session/load` fails on an existing DB. Callers MUST check
+ * `totalTextBytes <= MAX_LOSSLESS_PROTOCOL_REPLAY_BYTES` before sending so
+ * oversized histories fail loudly instead of being silently truncated by `agy`.
+ */
+export async function buildLosslessProtocolReplayParts(opts: {
+  historyMessages: readonly RequestMessage[];
+  tailMessages: readonly RequestMessage[];
+  explicitSystem?: string;
+  bridgeToolNames?: readonly string[] | boolean;
+  loadImage?: ImageBytesLoader;
+  signal?: AbortSignal;
+  nativeAudioModel?: boolean;
+}): Promise<{ parts: AcpPromptPart[]; totalTextBytes: number }> {
+  const parts: AcpPromptPart[] = [];
+  const effectiveSystem = extractSystemPrompt(
+    opts.historyMessages,
+    opts.explicitSystem,
+  );
+  const guidelines = formatHarnessGuidelines(effectiveSystem, opts.bridgeToolNames ?? false);
+  if (guidelines) {
+    appendTextPart(parts, quoteContextCommands(guidelines));
+  }
+
+  const historyLines: string[] = [];
+  for (const msg of opts.historyMessages) {
+    if (msg.role === 'system') continue;
+    if (msg.role === 'developer') {
+      const text = blocksToPlainText(msg.content).trim();
+      if (text) historyLines.push(`<developer_context>\n${text}\n</developer_context>`);
+    } else if (msg.role === 'user') {
+      const text = blocksToPlainText(msg.content).trim();
+      if (text && !isAmbientContextMessage(msg)) {
+        historyLines.push(`<user_turn>\n${text}\n</user_turn>`);
+      }
+    } else if (msg.role === 'assistant') {
+      const text = blocksToPlainText(msg.content).trim();
+      if (text) historyLines.push(`<assistant_turn>\n${text}\n</assistant_turn>`);
+    } else if (msg.role === 'tool') {
+      const toolMsg = msg as ToolResultMessage;
+      const text = blocksToPlainText(toolMsg.content);
+      historyLines.push(
+        `<tool_result id="${toolMsg.toolCallId}" status="${toolMsg.isError ? 'error' : 'ok'}">\n${text}\n</tool_result>`,
+      );
+    }
+  }
+
+  if (historyLines.length > 0) {
+    appendTextPart(
+      parts,
+      quoteContextCommands(
+        `Prior conversation history (already completed; continue with the current input below):\n<conversation_history>\n${historyLines.join('\n')}\n</conversation_history>`,
+      ),
+    );
+  }
+
+  const tailParts = await buildIncrementalPromptParts({
+    tailMessages: opts.tailMessages,
+    priorSystemPrompt: effectiveSystem,
+    loadImage: opts.loadImage,
+    signal: opts.signal,
+    nativeAudioModel: opts.nativeAudioModel,
+  });
+  for (const part of tailParts) {
+    if (part.type === 'text') appendTextPart(parts, part.text);
+    else parts.push(part);
+  }
+
+  let totalTextBytes = 0;
+  for (const part of parts) {
+    if (part.type === 'text') {
+      totalTextBytes += Buffer.byteLength(part.text, 'utf8');
+    }
+  }
+  return { parts, totalTextBytes };
+}
+
 export interface PendingToolResolution {
   toolCallId: string;
   content: readonly ContentBlock[];
@@ -673,8 +758,15 @@ export function planSessionSync(opts: {
   allowResumeFromReplay: boolean;
   dshSessionId?: string;
   purpose?: string;
+  /** ACP session IDs invalidated due to silent AGY CHECKPOINT divergence or consumed compaction turns. */
+  invalidatedAcpSessionIds?: ReadonlySet<string>;
 }): SessionSyncDecision {
   const { messages, pendingToolCallIds } = opts;
+  const isInvalidated = (sid: string | undefined): boolean =>
+    Boolean(sid && opts.invalidatedAcpSessionIds?.has(sid));
+  const activeAcpSessionId = isInvalidated(opts.activeAcpSessionId)
+    ? undefined
+    : opts.activeAcpSessionId;
 
   // Compaction (`purpose: 'compaction'`): reuse the existing warm (or resumable) ACP session with
   // its full toolset intact so the entire conversation prefix hits Google's KV cache and only the
@@ -713,7 +805,7 @@ export function planSessionSync(opts: {
       messages.length - 1,
     );
 
-    if (opts.activeAcpSessionId) {
+    if (activeAcpSessionId) {
       const effectiveToolsFp = opts.lastToolsFingerprint ?? compAnchorReplay?.toolsFingerprint;
       const toolsMatch = !effectiveToolsFp || effectiveToolsFp === opts.currentToolsFingerprint;
       const prefixIntact =
@@ -782,6 +874,7 @@ export function planSessionSync(opts: {
       opts.allowResumeFromReplay &&
       compAnchorIdx >= 0 &&
       compAnchorReplay?.acpSessionId &&
+      !isInvalidated(compAnchorReplay.acpSessionId) &&
       (!compAnchorReplay.dshSessionId || compAnchorReplay.dshSessionId === opts.dshSessionId) &&
       (!compAnchorReplay.toolsFingerprint ||
         compAnchorReplay.toolsFingerprint === opts.currentToolsFingerprint) &&
@@ -842,7 +935,7 @@ export function planSessionSync(opts: {
       opts.explicitSystem,
       messages.length - 1,
     );
-    if (opts.activeAcpSessionId) {
+    if (activeAcpSessionId) {
       return {
         kind: 'warm-incremental',
         tailMessages: [ephemeralMsg],
@@ -851,7 +944,12 @@ export function planSessionSync(opts: {
     }
     const sameOrLegacyDshSession =
       !anchorReplay?.dshSessionId || anchorReplay.dshSessionId === opts.dshSessionId;
-    if (opts.allowResumeFromReplay && anchorReplay?.acpSessionId && sameOrLegacyDshSession) {
+    if (
+      opts.allowResumeFromReplay &&
+      anchorReplay?.acpSessionId &&
+      !isInvalidated(anchorReplay.acpSessionId) &&
+      sameOrLegacyDshSession
+    ) {
       return {
         kind: 'resume-incremental',
         resumeAcpSessionId: anchorReplay.acpSessionId,
@@ -862,7 +960,7 @@ export function planSessionSync(opts: {
   }
 
   // 1. Mid-turn suspended MCP tool calls: match dispatched ToolResultMessages by toolCallId
-  if (pendingToolCallIds.size > 0 && opts.activeAcpSessionId) {
+  if (pendingToolCallIds.size > 0 && activeAcpSessionId) {
     const resultByCallId = new Map<string, ToolResultMessage>();
     const trailingNotes: string[] = [];
 
@@ -964,8 +1062,8 @@ export function planSessionSync(opts: {
   }
 
   const isWarmSession = Boolean(
-    opts.activeAcpSessionId &&
-      (!anchorReplay || anchorReplay.acpSessionId === opts.activeAcpSessionId),
+    activeAcpSessionId &&
+      (!anchorReplay || anchorReplay.acpSessionId === activeAcpSessionId),
   );
 
   const effectiveToolsFp = isWarmSession
@@ -1015,11 +1113,14 @@ export function planSessionSync(opts: {
   // requires rebuilding the trajectory.
   const sameOrLegacyDshSession =
     !anchorReplay?.dshSessionId || anchorReplay.dshSessionId === opts.dshSessionId;
-  const resumableAcpSessionId = isWarmSession
-    ? opts.activeAcpSessionId
+  const candidateAcpSessionId = isWarmSession
+    ? activeAcpSessionId
     : opts.allowResumeFromReplay && anchorReplay?.acpSessionId
       ? anchorReplay.acpSessionId
       : undefined;
+  const candidateInvalidated =
+    isInvalidated(opts.activeAcpSessionId) || isInvalidated(candidateAcpSessionId);
+  const resumableAcpSessionId = candidateInvalidated ? undefined : candidateAcpSessionId;
 
   const anchorHadToolCalls = messages[anchorIdx]!.content.some(
     (block) => block.type === 'tool-call',
@@ -1044,6 +1145,10 @@ export function planSessionSync(opts: {
 
   return {
     kind: 'cold-full-replay',
-    reason: toolsChanged ? 'tool-declarations-changed' : 'worker-restarted-without-resume',
+    reason: candidateInvalidated
+      ? 'acp-session-invalidated'
+      : toolsChanged
+        ? 'tool-declarations-changed'
+        : 'worker-restarted-without-resume',
   };
 }

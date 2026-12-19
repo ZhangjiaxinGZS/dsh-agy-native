@@ -1870,3 +1870,59 @@ test('planSessionSync resumes same ACP session after aborted tool turn when a ne
   });
   assert.equal(midCrash.kind, 'cold-full-replay');
 });
+
+test('planSessionSync refuses warm and resume reuse for invalidated ACP sessions and config defaults startupTimeoutMs to 60s', async () => {
+  const { resolveAgyAcpConfig, DEFAULT_STARTUP_TIMEOUT_MS } = await import('../dist/core.js');
+  assert.equal(DEFAULT_STARTUP_TIMEOUT_MS, 60_000);
+  assert.equal(resolveAgyAcpConfig({}).startupTimeoutMs, 60_000);
+
+  const u1 = { id: 'u-inv-1', role: 'user', content: [{ type: 'text', text: 'First turn' }], source: { kind: 'user' } };
+  const a1Base = { id: 'a-inv-1', role: 'assistant', content: [{ type: 'text', text: 'Reply 1' }] };
+  const digest = computeHistoryPrefixDigest([u1, a1Base], 1);
+  const a1 = {
+    ...a1Base,
+    source: {
+      provider: 'agy-acp',
+      model: 'gemini-4-carbon',
+      replayState: {
+        response: {
+          version: 1,
+          dshSessionId: 'dsh-inv-1',
+          acpSessionId: 'acp-dirty-1',
+          rawModelId: 'gemini-4-carbon-medium',
+          syncedMessageCount: 2,
+          toolsFingerprint: 'fp-1',
+          historyPrefixDigest: digest,
+        },
+      },
+    },
+  };
+  const u2 = { id: 'u-inv-2', role: 'user', content: [{ type: 'text', text: 'Second turn' }], source: { kind: 'user' } };
+  const invalidated = new Set(['acp-dirty-1']);
+
+  const warmBlocked = planSessionSync({
+    messages: [u1, a1, u2],
+    activeAcpSessionId: 'acp-dirty-1',
+    currentToolsFingerprint: 'fp-1',
+    lastToolsFingerprint: 'fp-1',
+    lastHistoryPrefixDigest: digest,
+    pendingToolCallIds: new Set(),
+    allowResumeFromReplay: true,
+    dshSessionId: 'dsh-inv-1',
+    invalidatedAcpSessionIds: invalidated,
+  });
+  assert.equal(warmBlocked.kind, 'cold-full-replay');
+  assert.equal(warmBlocked.reason, 'acp-session-invalidated');
+
+  const resumeBlocked = planSessionSync({
+    messages: [u1, a1, u2],
+    activeAcpSessionId: undefined,
+    currentToolsFingerprint: 'fp-1',
+    pendingToolCallIds: new Set(),
+    allowResumeFromReplay: true,
+    dshSessionId: 'dsh-inv-1',
+    invalidatedAcpSessionIds: invalidated,
+  });
+  assert.equal(resumeBlocked.kind, 'cold-full-replay');
+  assert.equal(resumeBlocked.reason, 'acp-session-invalidated');
+});

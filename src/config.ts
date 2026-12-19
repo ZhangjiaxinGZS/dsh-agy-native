@@ -4,6 +4,8 @@ import type { ResolvedAgyAcpConfig } from './types.js';
 
 export const DEFAULT_PROVIDER_ID = 'agy-acp';
 export const DEFAULT_PROVIDER_NAME = 'Antigravity (AGY ACP)';
+/** Default timeout (ms) for `agy acp` startup handshake and `session/new`. */
+export const DEFAULT_STARTUP_TIMEOUT_MS = 60_000;
 /**
  * Cap advertised DSH `contextWindow` at 500k by default so DSH's visible compaction
  * (`thresholdRatio = 0.8` -> 400k) preempts `agy`'s silent ~500k internal `CHECKPOINT` freeze.
@@ -55,7 +57,7 @@ export const Config = z.object({
     .natural()
     .min(3000)
     .max(120000)
-    .default(30000)
+    .default(DEFAULT_STARTUP_TIMEOUT_MS)
     .volatile()
     .description('Timeout (ms) for `agy acp` startup handshake and `session/new`.'),
   requestTimeoutMs: z
@@ -119,7 +121,10 @@ export function resolveAgyAcpConfig(raw: RawPluginConfig = {}): ResolvedAgyAcpCo
   const idleMinutes = Math.max(0, Number(plain.idleMinutes ?? 60));
   const idleTtlMs = Number.isFinite(idleMinutes) ? Math.round(idleMinutes * 60_000) : 3_600_000;
   const batchWindowMs = Math.min(500, Math.max(0, Number(plain.batchWindowMs ?? 25)));
-  const startupTimeoutMs = Math.max(3000, Number(plain.startupTimeoutMs ?? 30_000) || 30_000);
+  const startupTimeoutMs = Math.max(
+    3000,
+    Number(plain.startupTimeoutMs ?? DEFAULT_STARTUP_TIMEOUT_MS) || DEFAULT_STARTUP_TIMEOUT_MS,
+  );
   const requestTimeoutMs = Math.max(0, Number(plain.requestTimeoutMs ?? 0) || 0);
   const rawMaxBytes = Number(plain.maxToolOutputBytes ?? 0);
   const maxToolOutputBytes =

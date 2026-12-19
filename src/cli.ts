@@ -5,7 +5,7 @@ function printHelp(): void {
   console.log(`dsh-agy-native — TOS-safe Antigravity ACP provider for DeepSeek Harness
 
 Usage:
-  dsh-agy-native doctor [--json] [--agy-path <path>]
+  dsh-agy-native doctor [--json] [--agy-path <path>] [--timeout <ms>]
   dsh-agy-native --help
 
 Commands:
@@ -32,8 +32,14 @@ async function main(): Promise<void> {
   const jsonMode = args.includes('--json');
   const pathFlagIdx = args.indexOf('--agy-path');
   const agyPath = pathFlagIdx >= 0 ? args[pathFlagIdx + 1] : undefined;
+  const timeoutFlagIdx = args.indexOf('--timeout');
+  const rawTimeout = timeoutFlagIdx >= 0 ? Number(args[timeoutFlagIdx + 1]) : undefined;
+  const startupTimeoutMs =
+    typeof rawTimeout === 'number' && Number.isFinite(rawTimeout) && rawTimeout >= 3000
+      ? Math.floor(rawTimeout)
+      : undefined;
 
-  const report = await runAgyDoctor({ agyPath });
+  const report = await runAgyDoctor({ agyPath, startupTimeoutMs });
   if (jsonMode) {
     console.log(JSON.stringify(report, null, 2));
     if (!report.ok) process.exitCode = 1;
