@@ -531,6 +531,8 @@ export class SessionRuntime {
   readonly #loadImage?: ImageBytesLoader;
   readonly #logger?: AgyAdapterLogger;
   readonly #invalidatedAcpSessionIds = new Set<string>();
+  /** Tracks an active session that hit silent AGY CHECKPOINT mid-tool-loop so abort still invalidates it. */
+  #divergedInFlightSessionId?: string;
 
   readonly #transport: SharedTransport;
   readonly #ownsTransport: boolean;
@@ -624,6 +626,14 @@ export class SessionRuntime {
 
   async *streamTurn(options: GenerateOptions<string>): AsyncGenerator<StreamChunk> {
     if (options.signal?.aborted) {
+      if (this.#divergedInFlightSessionId) {
+        const divergedSid = this.#divergedInFlightSessionId;
+        this.#divergedInFlightSessionId = undefined;
+        this.#invalidateAcpSession(divergedSid, 'agy_checkpoint_diverged');
+        this.#endpoint?.dispose();
+        this.#endpoint = undefined;
+        await this.#abortInFlightTurn(true);
+      }
       throw options.signal.reason ?? new Error('Request aborted before start');
     }
 
@@ -648,12 +658,13 @@ export class SessionRuntime {
 
       const turnStartedAt = Date.now();
       let sessionOpMs = 0;
-      let agyCheckpointDiverged = false;
-      const preTurnBaseline = this.#cachedPromptBaseline;
+      let agyCheckpointDiverged =
+        Boolean(this.#divergedInFlightSessionId && this.#divergedInFlightSessionId === this.#activeAcpSessionId);
+      let preTurnBaseline = this.#cachedPromptBaseline;
 
       const isEphemeral = options.purpose === 'ephemeral';
       const pendingIds = this.#endpoint?.getDispatchedCallIds() ?? new Set<string>();
-      const syncPlan = planSessionSync({
+      const rawSyncPlan = planSessionSync({
         messages: options.messages,
         explicitSystem: options.system,
         activeAcpSessionId: this.#activeAcpSessionId,
@@ -671,6 +682,15 @@ export class SessionRuntime {
         purpose: options.purpose,
         invalidatedAcpSessionIds: this.#invalidatedAcpSessionIds,
       });
+      const syncPlan =
+        this.#divergedInFlightSessionId && rawSyncPlan.kind !== 'resolve-pending-tools'
+          ? (() => {
+              const divergedSid = this.#divergedInFlightSessionId;
+              this.#divergedInFlightSessionId = undefined;
+              this.#invalidateAcpSession(divergedSid, 'agy_checkpoint_diverged');
+              return { kind: 'cold-full-replay' as const, reason: 'acp-session-invalidated' };
+            })()
+          : rawSyncPlan;
 
       const priorWarmSessionId = this.#activeAcpSessionId;
       if (syncPlan.kind !== 'resolve-pending-tools') {
@@ -837,6 +857,7 @@ export class SessionRuntime {
           targetRawModelId = await this.#selectModel(client, options, cfg, fresh);
           if (incremental) {
             restoreBaselineFromAnchor(this.#activeAcpSessionId!);
+            preTurnBaseline = this.#cachedPromptBaseline;
             let effectiveTail = syncPlan.tailMessages;
             if (
               syncPlan.kind === 'resume-incremental' &&
@@ -884,6 +905,7 @@ export class SessionRuntime {
                   `Cannot rebuild multi-turn history: expected agy SQLite trajectory database at ${dbPath}.`,
                 );
               }
+              let loadedFreshSession = false;
               try {
                 await client.closeSession(freshSessionId);
                 this.#clearActiveSessionState();
@@ -898,6 +920,7 @@ export class SessionRuntime {
                   endpoint,
                   cwd: cfg.workingDirectory,
                 });
+                loadedFreshSession = true;
                 await client.setModel(freshSessionId, targetRawModelId);
                 this.#activeAcpSessionId = freshSessionId;
                 this.#activeRawModelId = targetRawModelId;
@@ -922,6 +945,12 @@ export class SessionRuntime {
                   if (routing) promptParts.unshift({ type: 'text', text: routing });
                 }
               } catch (sqliteErr) {
+                if (loadedFreshSession && !this.#activeAcpSessionId) {
+                  await client.closeSession(freshSessionId).catch(() => {});
+                }
+                if (options.signal?.aborted) {
+                  throw options.signal.reason ?? sqliteErr;
+                }
                 const errMsg = sqliteErr instanceof Error ? sqliteErr.message : String(sqliteErr);
                 const fallback = await buildLosslessProtocolReplayParts({
                   historyMessages: split.historyMessages,
@@ -1166,6 +1195,10 @@ export class SessionRuntime {
                   });
                 if (compacted) {
                   turnUsage.compactionDetected = true;
+                  if (options.purpose === undefined) {
+                    agyCheckpointDiverged = true;
+                    this.#divergedInFlightSessionId = this.#activeAcpSessionId;
+                  }
                 }
                 this.#cachedPromptBaseline = nextCachedPromptBaseline;
                 const stepPromptTokens =
@@ -1353,15 +1386,19 @@ export class SessionRuntime {
         queue.close();
         if (this.#activeAcpSessionId) client.setStreamCallbacks(this.#activeAcpSessionId);
         const activeSidAtExit = this.#activeAcpSessionId;
+        const shouldInvalidateDiverged =
+          agyCheckpointDiverged && (!this.hasPendingToolTurn || !delivered);
         if (options.purpose === 'compaction') {
           this.#invalidateAcpSession(activeSidAtExit, 'compaction_session_consumed');
-        } else if (agyCheckpointDiverged && !this.hasPendingToolTurn) {
+          this.#divergedInFlightSessionId = undefined;
+        } else if (shouldInvalidateDiverged) {
           this.#invalidateAcpSession(activeSidAtExit, 'agy_checkpoint_diverged');
+          this.#divergedInFlightSessionId = undefined;
         }
         if (
           !delivered ||
           options.purpose === 'compaction' ||
-          (agyCheckpointDiverged && !this.hasPendingToolTurn) ||
+          shouldInvalidateDiverged ||
           (isEphemeral && (syncPlan.kind === 'cold-full-replay' || this.hasPendingToolTurn))
         ) {
           endpoint.dispose();
@@ -1385,6 +1422,7 @@ export class SessionRuntime {
     const sessionId = this.#activeAcpSessionId;
     this.#clearActiveSessionState();
     this.#invalidatedAcpSessionIds.clear();
+    this.#divergedInFlightSessionId = undefined;
     const client = this.#client;
     this.#client = undefined;
     if (sessionId) await client?.closeSession(sessionId);

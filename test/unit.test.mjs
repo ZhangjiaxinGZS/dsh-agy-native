@@ -1925,4 +1925,93 @@ test('planSessionSync refuses warm and resume reuse for invalidated ACP sessions
   });
   assert.equal(resumeBlocked.kind, 'cold-full-replay');
   assert.equal(resumeBlocked.reason, 'acp-session-invalidated');
+
+  // Ephemeral & compaction purposes must also refuse invalidated sessions
+  const ephBlocked = planSessionSync({
+    messages: [u1, a1, u2],
+    activeAcpSessionId: 'acp-dirty-1',
+    currentToolsFingerprint: 'fp-1',
+    pendingToolCallIds: new Set(),
+    allowResumeFromReplay: true,
+    dshSessionId: 'dsh-inv-1',
+    purpose: 'ephemeral',
+    invalidatedAcpSessionIds: invalidated,
+  });
+  assert.equal(ephBlocked.kind, 'cold-full-replay');
+
+  const compBlocked = planSessionSync({
+    messages: [u1, a1, u2],
+    activeAcpSessionId: undefined,
+    currentToolsFingerprint: 'fp-1',
+    pendingToolCallIds: new Set(),
+    allowResumeFromReplay: true,
+    dshSessionId: 'dsh-inv-1',
+    purpose: 'compaction',
+    invalidatedAcpSessionIds: invalidated,
+  });
+  assert.equal(compBlocked.kind, 'cold-full-replay');
+});
+
+test('Boundary 5: buildLosslessProtocolReplayParts quotes bare slash commands in history, preserves live images, and counts UTF-8 bytes accurately', async () => {
+  const { buildLosslessProtocolReplayParts } = await import('../dist/core.js');
+  const { parts, totalTextBytes } = await buildLosslessProtocolReplayParts({
+    historyMessages: [
+      { role: 'user', content: [{ type: 'text', text: 'Run /compact and /plan on 中文内容' }] },
+      { role: 'assistant', content: [{ type: 'text', text: 'Done.' }] },
+    ],
+    tailMessages: [
+      {
+        role: 'user',
+        content: [
+          { type: 'text', text: 'Live request with /goal preserved' },
+          { type: 'image', attachment: { attachmentId: 'img-1', mediaType: 'image/png', width: 4, height: 4 } },
+        ],
+      },
+    ],
+    bridgeToolNames: ['read'],
+    loadImage: async () => ({ base64: 'AAAA', mimeType: 'image/png' }),
+  });
+  const textCombined = parts.filter((p) => p.type === 'text').map((p) => p.text).join('\n');
+  assert.match(textCombined, /`\/compact`/, 'Historical bare slash commands must be quoted');
+  assert.match(textCombined, /`\/plan`/, 'Historical bare slash commands must be quoted');
+  assert.match(textCombined, /Live request with \/goal preserved/, 'Live user input must stay verbatim');
+  assert.equal(parts.filter((p) => p.type === 'image').length, 1, 'Live image block must be preserved');
+  const expectedBytes = parts
+    .filter((p) => p.type === 'text')
+    .reduce((sum, p) => sum + Buffer.byteLength(p.text, 'utf8'), 0);
+  assert.equal(totalTextBytes, expectedBytes);
+});
+
+test('Boundary 6: cli doctor enforces --timeout and safely ignores invalid --timeout values', { timeout: 15000 }, async () => {
+  const { execFile } = await import('node:child_process');
+  const { promisify } = await import('node:util');
+  const { fileURLToPath } = await import('node:url');
+  const execFileAsync = promisify(execFile);
+  const testDir = path.dirname(fileURLToPath(import.meta.url));
+  const cliPath = path.join(testDir, '..', 'dist', 'cli.js');
+  const fakeAgy = path.join(testDir, 'fixtures', 'fake-agy.mjs');
+
+  // 1. Short --timeout 3000 with 4000ms session/new -> exits non-zero with timeout error
+  let failedAsExpected = false;
+  try {
+    await execFileAsync(process.execPath, [cliPath, 'doctor', '--json', '--agy-path', fakeAgy, '--timeout', '3000'], {
+      env: { ...process.env, FAKE_AGY_SLOW_NEW_MS: '4000' },
+    });
+  } catch (err) {
+    failedAsExpected = true;
+    const parsed = JSON.parse(err.stdout);
+    assert.equal(parsed.ok, false);
+    assert.match(parsed.error, /timed out after 3000ms/);
+  }
+  assert.equal(failedAsExpected, true, 'doctor --timeout 3000 must fail when session/new takes 4000ms');
+
+  // 2. Invalid --timeout abc falls back cleanly to default 60000ms and succeeds
+  const { stdout } = await execFileAsync(
+    process.execPath,
+    [cliPath, 'doctor', '--json', '--agy-path', fakeAgy, '--timeout', 'abc'],
+    { env: { ...process.env, FAKE_AGY_SLOW_NEW_MS: '0' } },
+  );
+  const okReport = JSON.parse(stdout);
+  assert.equal(okReport.ok, true);
+  assert.equal(okReport.rawModelCount, 4);
 });

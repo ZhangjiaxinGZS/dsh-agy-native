@@ -68,6 +68,8 @@ function appendFakeDbStep(sessionId, stepType, status, payloadBuf) {
     db.prepare(
       'INSERT INTO steps (idx, step_type, status, has_subtrajectory, step_payload, step_format) VALUES (?, ?, ?, 0, ?, 0)',
     ).run(nextIdx, stepType, status, payloadBuf ?? Buffer.alloc(0));
+  } catch {
+    // Ignore schema mismatch in FAKE_AGY_CORRUPT_SCHEMA test mode
   } finally {
     db.close();
   }
@@ -175,6 +177,22 @@ rl.on('line', async (line) => {
     const sessionId = `fake-sess-${process.pid}-${++sessionCounter}`;
     createdInThisProcess.add(sessionId);
     initFakeTrajectoryDb(sessionId);
+    if (process.env.FAKE_AGY_CORRUPT_SCHEMA === '1') {
+      const stateDir = process.env.AGY_STATE_DIR?.trim();
+      if (stateDir) {
+        const dbPath = path.join(stateDir, 'conversations', `${sessionId}.db`);
+        const db = new DatabaseSync(dbPath);
+        try {
+          db.exec('DROP TABLE IF EXISTS steps; CREATE TABLE IF NOT EXISTS steps_v2 (id integer PRIMARY KEY);');
+        } finally {
+          db.close();
+        }
+      }
+    }
+    const slowNewMs = Number(process.env.FAKE_AGY_SLOW_NEW_MS ?? 0);
+    if (slowNewMs > 0) {
+      await new Promise((r) => setTimeout(r, slowNewMs));
+    }
     sessions.set(sessionId, {
       mcpServer: msg.params?.mcpServers?.[0],
       modelId: 'gemini-4-carbon-medium',
@@ -319,6 +337,72 @@ rl.on('line', async (line) => {
           },
         },
       });
+      return;
+    }
+
+    if (textJoined.includes('CALL_TOOL_AFTER_CHECKPOINT') && sess.mcpServer) {
+      // Simulate silent AGY CHECKPOINT (40k -> 10k) happening BEFORE an MCP tool call!
+      send({
+        method: 'session/update',
+        params: {
+          sessionId,
+          update: { sessionUpdate: 'usage_update', used: 10_000, size: 1_048_576 },
+        },
+      });
+      const r1 = await callMcp(sess.mcpServer, 'tools/call', {
+        name: 'get_left',
+        arguments: { q: 'AFTER_CP' },
+      });
+      if (sess.cancelled) {
+        send({ id: msg.id, result: { stopReason: 'cancelled' } });
+        return;
+      }
+      const out = r1?.result?.content?.[0]?.text ?? '';
+      if (out === 'SLOW_AFTER_CP') {
+        await new Promise((r) => setTimeout(r, 120));
+        if (sess.cancelled) {
+          send({ id: msg.id, result: { stopReason: 'cancelled' } });
+          return;
+        }
+      }
+      send({
+        method: 'session/update',
+        params: {
+          sessionId,
+          update: { sessionUpdate: 'usage_update', used: 10_500, size: 1_048_576 },
+        },
+      });
+      send({
+        method: 'session/update',
+        params: {
+          sessionId,
+          update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `ToolAfterCheckpoint=${out}` } },
+        },
+      });
+      send({
+        id: msg.id,
+        result: {
+          stopReason: 'end_turn',
+          usage: { inputTokens: 10_500, outputTokens: 20, cachedReadTokens: 0, totalTokens: 10_520 },
+        },
+      });
+      return;
+    }
+
+    if (textJoined.includes('SLOW_COMPACTION_FOR_ABORT')) {
+      await new Promise((r) => setTimeout(r, 400));
+      if (sess.cancelled) {
+        send({ id: msg.id, result: { stopReason: 'cancelled' } });
+        return;
+      }
+      send({
+        method: 'session/update',
+        params: {
+          sessionId,
+          update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Slow compaction done' } },
+        },
+      });
+      send({ id: msg.id, result: { stopReason: 'end_turn' } });
       return;
     }
 
@@ -600,6 +684,26 @@ rl.on('line', async (line) => {
         });
       }
       send({ id: msg.id, result: { stopReason: sess.cancelled ? 'cancelled' : 'end_turn' } });
+      return;
+    }
+
+    if (textJoined.includes('CALL_FALLBACK_PARALLEL_TOOLS') && sess.mcpServer) {
+      const [r1, r2] = await Promise.all([
+        callMcp(sess.mcpServer, 'tools/call', { name: 'get_left', arguments: { q: 'L' } }),
+        callMcp(sess.mcpServer, 'tools/call', { name: 'get_right', arguments: { q: 'R' } }),
+      ]);
+      const t1 = r1?.result?.content?.[0]?.text ?? '';
+      const t2 = r2?.result?.content?.[0]?.text ?? '';
+      const imgTag = imagePart ? ` Img=${Buffer.from(imagePart.data, 'base64').toString('utf8')}` : '';
+      const quotedTag = textJoined.includes('`/compact`') ? ' QuotedSlash=ok' : '';
+      send({
+        method: 'session/update',
+        params: {
+          sessionId,
+          update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `Combined=${t1}+${t2}${imgTag}${quotedTag}` } },
+        },
+      });
+      send({ id: msg.id, result: { stopReason: 'end_turn' } });
       return;
     }
 
